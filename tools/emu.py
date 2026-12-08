@@ -13,6 +13,9 @@ Actions (frame-scheduled, executed in order; a frame = one vsync):
   vram NAME         dump the whole VRAM as raw 16-bit pixels to NAME.vram in --out (no PNG)
   pc N              print the CPU state (EXCEPTION ... (sample) lines, symbolized) every frame for N frames
   prof N            sample the PC every frame for N frames and print a PROFILE histogram (by function and by caller)
+  profreset [PERIOD] zero the statistical profiler (PS1_PROF builds, src/ps1/sprof.c: Timer 0 PC histogram); PERIOD =
+                    dot-clock ticks between samples (default 21000 = ~260 Hz, ~2% slower; 2600 = ~2 kHz, ~15% slower)
+  profdump NAME     write its histogram + counters to NAME.sprof in --out (report: tools/sprof.py)
   quit              print the final CPU state + FPS and exit emulator
 Emulator lookup: --redux PATH, then $PCSX_REDUX, then tools/redux/pcsx-redux.exe (Windows) or
 tools/redux/PCSX-Redux-HEAD-x86_64.AppImage (elsewhere), then `pcsx-redux` on PATH.  nm lookup:
@@ -52,6 +55,9 @@ def redux_candidates(cli=None):
         c.append(("--redux", cli))
     if os.environ.get("PCSX_REDUX"):
         c.append(("$PCSX_REDUX", os.environ["PCSX_REDUX"]))
+    if not WIN:
+        # an AppImage unpacked once with --appimage-extract: needs no FUSE and is safe for concurrent runs
+        c.append(("default", os.path.join(ROOT, "tools", "redux", "squashfs-root", "AppRun")))
     c.append(("default", os.path.join(ROOT, "tools", "redux",
                                       "pcsx-redux.exe" if WIN else "PCSX-Redux-HEAD-x86_64.AppImage")))
     return c
@@ -95,7 +101,7 @@ def symbol_addr(name):
     return 0
 
 
-def gen_lua(actions, outdir, watch_addr=0, watchdog=12):
+def gen_lua(actions, outdir, watch_addr=0, watchdog=12, sprof_addr=0):
     lines = ["local acts = {"]
     for a in actions:
         w = a.split()
@@ -115,6 +121,13 @@ def gen_lua(actions, outdir, watch_addr=0, watchdog=12):
             lines.append("  {op='pc', n=%d}," % int(w[1]))
         elif w[0] == "prof":
             lines.append("  {op='prof', n=%d}," % int(w[1]))
+        elif w[0] == "profreset":
+            n = int(w[1]) if len(w) > 1 else 0
+            if n and not 600 <= n <= 52000:  # Timer 0 target is 16 bits (+25% jitter); below ~600 the IRQ load starves the game
+                raise SystemExit("profreset PERIOD must be 600..52000 dot-clock ticks")
+            lines.append("  {op='profreset', n=%d}," % n)
+        elif w[0] == "profdump":
+            lines.append("  {op='profdump', name='%s'}," % w[1])
         else:
             raise SystemExit("bad action: " + a)
     lines.append("}")
@@ -122,6 +135,7 @@ def gen_lua(actions, outdir, watch_addr=0, watchdog=12):
 local outdir = '%s'
 local watch_addr = %d
 local watchdog_limit = %d
+local sprof_addr = %d
 
 local pad = PCSX.SIO0.slots[1].pads[1]
 local mem = PCSX.getMemPtr()
@@ -131,6 +145,19 @@ local function framecount()
   local a = bit.band(watch_addr, 0x1fffff)
   return mem[a] + mem[a+1]*256 + mem[a+2]*65536 + mem[a+3]*16777216
 end
+-- statistical profiler (src/ps1/sprof.c): u32 magic, text_base, total, other, nbuckets, shift, period, clk, u16 hist[]
+local function sprof_u32(o)
+  local a = bit.band(sprof_addr, 0x1fffff) + o
+  return mem[a] + mem[a+1]*256 + mem[a+2]*65536 + mem[a+3]*16777216
+end
+local function sprof_check(what)
+  if sprof_addr == 0 or sprof_u32(0) ~= 0x46525053 then
+    print('SPROF ' .. what .. ': no profiler in this build (needs -DPS1_PROF=1) or not initialised yet')
+    return false
+  end
+  return true
+end
+local function sprof_size() return 32 + 2 * sprof_u32(16) end
 local idx, left, holding = 1, 0, nil
 local frames = 0
 local function shot(name)
@@ -161,6 +188,24 @@ local function step()
       local r = PCSX.getRegisters()
       print(string.format('PCSAMPLE %%08x %%08x', r.pc, r.GPR.n.ra))
       a.n = a.n - 1; if a.n <= 0 then idx = idx + 1 end; return
+    elseif a.op == 'profreset' then
+      if sprof_check('profreset') then
+        local a0 = bit.band(sprof_addr, 0x1fffff)
+        for o = 8, 15 do mem[a0 + o] = 0 end
+        for o = 32, sprof_size() - 1 do mem[a0 + o] = 0 end
+        if a.n > 0 then
+          for i = 0, 3 do mem[a0 + 24 + i] = bit.band(bit.rshift(a.n, 8 * i), 255) end
+        end
+      end
+      idx = idx + 1
+    elseif a.op == 'profdump' then
+      if sprof_check('profdump') then
+        local a0 = bit.band(sprof_addr, 0x1fffff)
+        local f = Support.File.open(outdir .. '/' .. a.name .. '.sprof', 'TRUNCATE')
+        f:write(ffi.string(mem + a0, sprof_size())); f:close()
+        print(string.format('SPROF %%s: %%d samples (%%d outside the text range), frame %%d', a.name, sprof_u32(8), sprof_u32(12), frames))
+      end
+      idx = idx + 1
     elseif a.op == 'pc' then
       local r = PCSX.getRegisters()
       print(string.format('EXCEPTION pc=%%08x ra=%%08x sp=%%08x (sample)', r.pc, r.GPR.n.ra, r.GPR.n.sp))
@@ -195,7 +240,7 @@ keep_pause = PCSX.Events.createEventListener('ExecutionFlow::Pause', function(ev
   shot('crash')
   PCSX.quit(3)
 end)
-""" % (outdir, watch_addr, watchdog))
+""" % (outdir, watch_addr, watchdog, sprof_addr))
     return "\n".join(lines)
 
 
@@ -292,7 +337,7 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     actions = args.actions or ["wait 300", "shot boot", "quit"]
     lua = os.path.join(args.out, "script.lua")
-    open(lua, "w").write(gen_lua(actions, args.out, symbol_addr("video_framecount"), args.watchdog))
+    open(lua, "w").write(gen_lua(actions, args.out, symbol_addr("video_framecount"), args.watchdog, symbol_addr("sprof_data")))
     cmd = [redux, "-no-ui", "-run", "-fastboot", "-no-update", "-stdout", "-lua_stdout",
            "-dofile", lua, "-interpreter" if not args.dynarec else "-dynarec", "-2mb"]
     cmd += ["-iso", args.iso]
@@ -301,6 +346,8 @@ def main():
     if args.memcard:
         cmd += ["-memcard1", args.memcard]
     env = dict(os.environ, HOME=os.path.join(args.out, "home"))
+    if redux.endswith(".AppImage"):
+        env.setdefault("APPIMAGE_EXTRACT_AND_RUN", "1")  # no FUSE (containers): self-extract instead of mounting
     if WIN:
         env["APPDATA"] = env["HOME"]  # Windows PCSX-Redux keeps pcsx.json under %APPDATA%
     os.makedirs(env["HOME"], exist_ok=True)

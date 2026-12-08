@@ -384,6 +384,10 @@ void gamenumber(long x,long y,long n,char s)
 }
 
 
+#ifdef PS1_FREEZE
+int ps1_frozen;   /* PS1 debug: world + clock stopped (see the main loop); the vblank handler tests it */
+#endif
+
 char recbuf[80];
 void allowtimetocorrecterrorswhenquitting(void)
 {
@@ -6382,6 +6386,29 @@ int duke_main(void)
         audio_update();
         PFS_LAP(3);
 
+#ifdef PS1_FREEZE
+        /* PS1 debug: -DPS1_FREEZE=<tics> stops the world and the game clock that many game tics after the level
+           started; the renderer then redraws the same frame for ever (pixel-exact regression shots, stable
+           per-frame timings).  Texture streaming keeps running, so wait until it has settled. */
+        if( !ps1_frozen && (ps[myconnectindex].gm&MODE_GAME) )
+        {
+            if( ps[myconnectindex].player_par >= PS1_FREEZE )
+            {
+                ps1_frozen = 1;
+                totalclock = ototalclock;
+            }
+            else
+            {
+                /* fast-forward: exactly one game tic per pass and nothing drawn, so the frozen state does not
+                   depend on how fast frames are rendered */
+                totalclock = ototalclock+TICSPERFRAME;
+                moveloop();
+                ps1_inframe = 0;
+                continue;
+            }
+        }
+        if( !ps1_frozen )
+#endif
         if( ud.recstat == 2 || ud.multimode > 1 || ( ud.show_help == 0 && (ps[myconnectindex].gm&MODE_MENU) != MODE_MENU ) )
             if( ps[myconnectindex].gm&MODE_GAME )
                 if( moveloop() ) continue;

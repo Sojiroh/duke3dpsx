@@ -119,17 +119,18 @@ static void rend_draw_tint(void)
 
 #ifdef PS1_PROF
 /* PS1 debug: every 120 frames print texture-cache and primitive-buffer statistics */
-static int prof_flat;   /* placeholder quads emitted by emit_flat (tile not resident) */
+static int prof_flat;   /* flat-colour quads emitted by emit_flat (tile not resident, no placeholder) */
+static int prof_ph;     /* quads drawn with a quarter-res placeholder (tile not resident yet) */
 static void rend_prof_frame(void)
 {
 	static int n, maxbytes;
 	int b = video_list_bytes();
 	if (b > maxbytes) maxbytes = b;
 	if (++n < 120) return;
-	dbg("PROF tex: resident %d half-res %d vram %d%% active %d%% loads %d (half %d, old rule would be half %d) misses %d flat/frame %d.%02d | prims: max list %d bytes, dropped 3D %d (reserve %d)\n",
-		tex_stat_resident, tex_stat_half, tex_vram_pct(), tex_active_pct(), tex_stat_loads, tex_stat_halfloads, tex_stat_oldhalf, tex_stat_misses,
-		prof_flat / 120, prof_flat * 100 / 120 % 100, maxbytes, rend_dropped_3d, PRIM_RESERVE);
-	n = 0; maxbytes = 0; rend_dropped_3d = 0; prof_flat = 0;
+	dbg("PROF tex: resident %d half-res walls %d sprites %d upgrades %d vram %d%% active %d%% loads %d (half %d, old rule would be half %d) misses %d flat/frame %d.%02d ph/frame %d.%02d | prims: max list %d bytes, dropped 3D %d (reserve %d)\n",
+		tex_stat_resident, tex_stat_half, tex_stat_halfspr, tex_stat_upgrades, tex_vram_pct(), tex_active_pct(), tex_stat_loads, tex_stat_halfloads, tex_stat_oldhalf, tex_stat_misses,
+		prof_flat / 120, prof_flat * 100 / 120 % 100, prof_ph / 120, prof_ph * 100 / 120 % 100, maxbytes, rend_dropped_3d, PRIM_RESERVE);
+	n = 0; maxbytes = 0; rend_dropped_3d = 0; prof_flat = 0; prof_ph = 0;
 }
 #endif
 
@@ -297,9 +298,12 @@ static void emit_quad(const TexRef *ref, u16 clut, const QV *q, int trans, int g
 	int wrapw = (ref->w == ref->bw), wraph = (ref->h == ref->bh);
 	QV hq[4], vq[4];
 	if (depth == 0 && prim_3d_full()) { rend_dropped_3d++; return; }
+#ifdef PS1_PROF
+	if (depth == 0 && ref->shift == 2) prof_ph++;
+#endif
 
-	if (ref->half && depth == 0) {
-		for (i = 0; i < 4; i++) { hq[i] = q[i]; hq[i].u >>= 1; hq[i].v >>= 1; }
+	if (ref->shift && depth == 0) {
+		for (i = 0; i < 4; i++) { hq[i] = q[i]; hq[i].u >>= ref->shift; hq[i].v >>= ref->shift; }
 		q = hq;
 	}
 	umin = umax = q[0].u; vmin = vmax = q[0].v;
@@ -353,7 +357,7 @@ static void emit_quad(const TexRef *ref, u16 clut, const QV *q, int trans, int g
 		if (emit_single_v) {
 			int period = 1;
 			while (period < ref->th) period <<= 1;
-			if (ref->half) period >>= 1;
+			period >>= ref->shift;
 			if (period > ref->h) {
 				int pb = ((vmin + vmax) >> 1) & ~(period - 1);
 				QV *vc = vq;
@@ -1191,7 +1195,7 @@ static void dorotatesprite(long sx, long sy, long z, short a, short picnum, sign
 		/* PS1: far corners sit on the exclusive edge xsiz/ysiz so a 1:1 glyph samples every texel (the GPU
 		   reads texel floor(u) at a pixel's left/top edge); -1 only if the 8-bit window cannot hold it */
 		if (ref.npieces == 1) {
-			int hw = xsiz >> ref.half, hh = ysiz >> ref.half;
+			int hw = xsiz >> ref.shift, hh = ysiz >> ref.shift;
 			if (ref.w == ref.bw ? hw > 255 : ref.u + hw > 255) ufar--;
 			if (ref.h == ref.bh ? hh > 255 : ref.v + hh > 255) vfar--;
 		}

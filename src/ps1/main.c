@@ -1,4 +1,5 @@
 #include "psx.h"
+#include "sprof.h"
 
 extern int duke_main(void);   /* src/game/game.c */
 
@@ -63,6 +64,7 @@ int main(void)
 	stack_probe_init();
 	video_init();
 	prof_init();
+	sprof_init();   /* PS1: PROF builds only */
 	pad_init();
 	pak_init();
 	return duke_main();

@@ -346,6 +346,7 @@ void loadpics_group(const char *map)
 		tilesect[t] = buf[i+2] | (buf[i+3]<<8);
 		if (tileflags[t] & 1) tileaux[t] = buf[i+4] | (buf[i+5]<<8);
 	}
+	tex_placeholders_load(name + 8);   /* PS1: the level's quarter-res wall/floor placeholders (uses the staging buffer: after the group table above) */
 }
 
 long loadpics(char *filename)

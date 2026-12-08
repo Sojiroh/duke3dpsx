@@ -150,10 +150,12 @@ void cacheit(void)
 
 extern u32 tex_sector(int picnum);
 extern int tex_vram_pct(void);
+extern int tex_buddy_pages(void);
 /* % of VRAM the preload may add. The level group is ordered by distance from the start, so this buys the nearest
    ~7 hops. E1L1 emulator runs: 39% = 440 vs level load, 111 misses in the first 120 frames; 55% = 500 vs, 86;
    70% = 584 vs, 83 (load time grows ~4 vs per %, misses flatten). */
 #define PRELOAD_BUDGET_PCT 55
+#define PRELOAD_BUDDY_PAGES 8   /* of 12 VRAM pages (the base build ended its preload on 8 buddy + 4 shelf pages) */
 #define PRELOAD_MAX 400         /* >= the most tiles any map requests (353, E3L8) */
 
 void docacheit(void)
@@ -186,7 +188,9 @@ void docacheit(void)
        reads runs of neighbouring tiles with one CD command; done in chunks to honour the VRAM budget */
     for(i=0;i<n;)
     {
-        if(tex_vram_pct() >= cap) break;
+        /* PS1: also stop at PRELOAD_BUDDY_PAGES wall/floor pages: full-res walls and the placeholders scatter over more
+           pages than the % budget suggests (E2L1: 11 of 12), leaving the sprites' shelf pages starved (weapon not drawn) */
+        if(tex_vram_pct() >= cap || tex_buddy_pages() >= PRELOAD_BUDDY_PAGES) break;
         k = n-i < 12 ? n-i : 12;
         tex_preload_list(list+i,(int)k);
         i += k;

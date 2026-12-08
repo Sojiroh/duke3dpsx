@@ -14,6 +14,7 @@ Pack layout (little-endian, every entry starts on a 2048-byte sector):
                         u16 sizx, u16 sizy, u32 picanm, u16 piece0, u8 npieces, u8 flags
               PIECES    piece records (16 bytes): u16 tile, u8 w8?,... see TilePiece.pack
               TILEDATA  concatenated tile pixel data (row-major, even stride), sector aligned per piece
+              PHGRP     per-level quarter-res placeholders of wall/floor tiles (see add_placeholders; index in data_index.h)
               <maps>    E1L1.MAP ... as-is
               GAME.CON etc. as-is
               <sounds>  (added by snd pipeline) ...
@@ -217,7 +218,12 @@ def build_tiles(tiles, pal, halfres=()):
             hpix = hp.pixels
             sprhalfbytes += len(hp.pixels)
         if len(tile_pieces) == 1:
-            tilepix[n] = (tile_pieces[0].pixels, hpix, halfonly)
+            # PS1: wall/floor-class tiles of at least 32x32 texels also get a quarter-resolution copy (the half-res
+            # downscale applied twice) for the always-resident placeholders (add_placeholders)
+            quarter = None
+            if n in wallish and t.sizx >= PH_MIN and t.sizy >= PH_MIN:
+                quarter = downscale_half(downscale_half(img, pal, nearest), pal, nearest)
+            tilepix[n] = (tile_pieces[0].pixels, hpix, halfonly, quarter)
             if n not in wallish:
                 flags |= 2   # sprite class: the runtime packs it with the shelf allocator (no texture window / wrapping)
         recs += struct.pack("<HHiHHHH", t.sizx, t.sizy, t.picanm, tile_pieces[0].sector,
@@ -348,8 +354,9 @@ def build_groups(g, tiles, tilepix, data, pack, N):
     (so texcache needs no change). Disc order: full-res pieces first, then the half-res copies, each ordered
     by level_tile_ranks() (always-needed tiles, then by portal distance from the player start, then
     unreachable ones; ties by tile number), so the preload and the streaming read the nearest tiles first.
-    Multi-piece tiles stay global. Returns {map: (first sector, sector count)}."""
-    groups = {}
+    Multi-piece tiles stay global. Returns ({map: (first sector, sector count)}, {map: [wall/floor tiles of the level
+    that have a quarter-res copy]})."""
+    groups, phlists = {}, {}
     for name in g.names(".MAP"):
         board = G.parse_map(g.read(name))
         rank = level_tile_ranks(board, tiles, N)
@@ -372,7 +379,72 @@ def build_groups(g, tiles, tilepix, data, pack, N):
         mname = name[:-4]
         pack.add("TILEMAP_" + mname, recs)
         groups[mname] = (first, len(data) // SECTOR - first)
-    return groups
+        phlists[mname] = [t for t in sorted(ts) if tilepix[t][3] is not None]
+    return groups, phlists
+
+
+PH_MIN = 32   # smallest tile (both dimensions) that gets a placeholder
+
+
+def ph_block(w, h):
+    """Pow2 VRAM block (texels) texcache.c gives a w x h upload (stride multiple of 16, rows multiple of 4)."""
+    bw = 8
+    while bw < max(16, (w + 15) & ~15):
+        bw <<= 1
+    bh = 8
+    while bh < ((h + 3) & ~3):
+        bh <<= 1
+    return bw * bh
+
+
+def add_placeholders(pack, tilepix, phlists):
+    """PS1: PHGRP, the always-resident quarter-resolution placeholders of wall/floor tiles.  texcache.c reads a
+    level's blob in one CD command at level start and uploads every tile as a locked VRAM block, so a wall whose
+    real tile is still streaming in is drawn blurry instead of as a flat colour.
+    The index (map name -> first sector in PHGRP, sector count, record count) is not a second pack entry: it goes
+    into data_index.h as the DAT_PH_MAPS X-macro (returned here as a list), so the level start needs one CD command
+    instead of two (each costs ~10 vsyncs).  A level blob starts on a sector boundary: nrec records { u16 tile; u8 w; u8 h;
+    u32 byte offset of the pixels in the blob }, padded to 64 bytes, then the pixel rows (stride = w rounded up to 16,
+    rows rounded up to 4, i.e. the upload layout of the real tiles).  Records are ordered by decreasing VRAM block
+    size (the runtime allocates in that order: big blocks first fragment the buddy pages least)."""
+    grp, table = bytearray(), []
+    tot = [0, 0, 0, 0]
+    print("placeholders (quarter-res wall/floor tiles >= %d px):" % PH_MIN)
+    for mname in sorted(phlists):
+        ts = phlists[mname]
+        items = []
+        for t in ts:
+            q = tilepix[t][3]
+            h, w = q.shape
+            assert w < 256 and h < 256
+            items.append((-ph_block(w, h), t, w, h, q))
+        items.sort(key=lambda it: (it[0], it[1]))
+        assert len(items) <= 254, (mname, len(items))   # texcache.c: u8 tile index
+        recs, pix = bytearray(), bytearray()
+        base = (8 * len(items) + 63) & ~63
+        texels = blocks = 0
+        for nb, t, w, h, q in items:
+            stride, rows = max(16, (w + 15) & ~15), (h + 3) & ~3
+            buf = np.full((rows, stride), 255, dtype=np.uint8)
+            buf[:h, :w] = q
+            recs += struct.pack("<HBBI", t, w, h, base + len(pix))
+            pix += buf.tobytes()
+            texels += w * h
+            blocks += -nb
+        blob = bytes(recs) + b"\0" * (base - len(recs)) + bytes(pix)
+        assert len(blob) <= 65536, (mname, len(blob))   # the 64 KB staging buffer
+        first = len(grp) // SECTOR
+        grp += blob + b"\0" * (align(len(blob)) - len(blob))
+        table.append((mname, first, align(len(blob)) // SECTOR, len(items)))
+        print("  %-5s %3d tiles %6d texels %6d block texels (%.1f%% of cache) %6d bytes" %
+              (mname, len(items), texels, blocks, blocks * 100.0 / (768 * 512 * 2), len(blob)))
+        for i, v in enumerate((len(items), texels, blocks, len(blob))):
+            tot[i] += v
+    assert all(len(m) < 8 and first < 65536 and nsect <= 32 for m, first, nsect, _ in table)
+    pack.add("PHGRP", grp)
+    print("placeholders: %d maps, %d tiles, %d texels, %d block texels, %d bytes (disc growth %d KB, 1 pack entry)" %
+          (len(phlists), tot[0], tot[1], tot[2], tot[3], align(len(grp)) // 1024))
+    return table
 
 
 def write_pals(g):
@@ -714,7 +786,8 @@ def main():
     gsize = len(tiledata)
     # PS1: the level groups are appended to the TILEDATA blob (their sectors are relative to TILEDATA)
     N = load_names(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "game", "names.h"))
-    groups = build_groups(g, tiles, tilepix, tiledata, pack, N)
+    groups, phlists = build_groups(g, tiles, tilepix, tiledata, pack, N)
+    phmap = add_placeholders(pack, tilepix, phlists)   # next to the TILEMAP_* entries (read just before it) and ahead of TILEDATA: a short seek
     pack.add("TILEDATA", tiledata)
     print("tile groups: %d maps, %.1f MB (global TILEDATA %.1f MB)" % (len(groups), (len(tiledata) - gsize) / 1e6, gsize / 1e6))
 
@@ -736,6 +809,10 @@ def main():
         for name, sec, size, aux in table:
             ident = re.sub(r"[^A-Z0-9_]", "_", name)
             h.write("#define DAT_%s_SECTOR %d\n#define DAT_%s_SIZE %d\n" % (ident, sec, ident, size))
+        h.write("/* placeholder index (texcache.c): X(map name, first sector in PHGRP, sector count, record count) */\n#define DAT_PH_MAPS \\\n")
+        for mname, first, nsect, nrec in phmap:
+            h.write('  X("%s", %d, %d, %d) \\\n' % (mname, first, nsect, nrec))
+        h.write("\n")
         for mname, (first, n) in sorted(groups.items()):
             h.write("#define DAT_TILEGRP_%s_SECTOR %d   /* relative to TILEDATA */\n#define DAT_TILEGRP_%s_NSECT %d\n" % (mname, first, mname, n))
     total = os.path.getsize(os.path.join(outdir, "DUKE.DAT"))

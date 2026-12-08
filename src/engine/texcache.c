@@ -114,17 +114,38 @@ typedef struct {
 	u8 half;
 	u32 lastuse;
 	u16 w, h, xoff, yoff;
-	u8 page, sx, sy, sh;   /* shelf-class slot (node < 0): page, texel x, row y, shelf height / 4 */
+	u8 page, sx, sy, sh;   /* shelf-class slot (node < 0): page, texel x, row y, shelf height / 4. Buddy slot: sh = 1 for an upgrade copy (SLOT_UPG) */
 } Slot;
 static Slot slots[MAXSLOTS];
+/* full-res copy of a tile whose half-res copy is still the one tile2slot[] points to (see upgrade_start); kept in the otherwise unused
+   `sh` of buddy slots so that the slot stays 24 bytes */
+#define SLOT_UPG(sl) ((sl)->node >= 0 && (sl)->sh)
 static void shelf_free(const Slot *sl);
 static u16 tile2slot[MAXTILES];   /* piece 0 slot or 0xffff */
-static u32 texframe = 1;
 static u32 vram_used;             /* resident block texels */
 #define VRAM_TEXELS (768 * 512 * 2)
+#ifdef PS1_FREEZE
+#define VRAM_PRESSURE (VRAM_TEXELS * 2)   /* debug: frozen-scene builds never pick half-res walls (deterministic frames) */
+#else
 #define VRAM_PRESSURE (VRAM_TEXELS * 6 / 10)
+#endif
 #define PRESSURE_WINDOW 120       /* frames: only slots used this recently (or locked) count as VRAM pressure */
-int tex_stat_resident, tex_stat_misses, tex_stat_loads, tex_stat_half;
+static u32 texframe = PRESSURE_WINDOW + 2;   /* PS1: starts beyond the window so that "just outside the window" stamps (age_slot) are valid from the first frame */
+int tex_stat_resident, tex_stat_misses, tex_stat_loads, tex_stat_half, tex_stat_halfspr, tex_stat_upgrades;   /* half = wall/floor tiles resident at half res, halfspr = sprite-class ones */
+
+/* PS1: always-resident quarter-resolution placeholders of the level's wall/floor tiles (mkdata.py add_placeholders):
+   locked buddy blocks outside the slot table, returned by tex_lookup() while the real tile streams in. */
+#define MAXPH 254
+typedef struct { s16 node; u8 w, h; } PhRec;
+static PhRec ph[MAXPH];
+static u8 ph_idx[MAXTILES];       /* 1 + index into ph[], 0 = no placeholder */
+static int ph_n;
+static u32 ph_texels;             /* block texels held by the placeholders (counted in vram_used) */
+#if defined(PS1_PHTEST) && PS1_PHTEST
+#define PH_ONLY(p) (ph_idx[p])    /* debug: the real texture of a tile that has a placeholder is never loaded */
+#else
+#define PH_ONLY(p) 0
+#endif
 #ifdef PS1_PROF
 int tex_stat_halfloads, tex_stat_oldhalf;   /* cumulative loads: chosen half-res / would have been half-res under the old "vram_used > 60%" rule */
 #endif
@@ -266,13 +287,15 @@ static const PakEntry *tiledata;
 #define TEX_SPRITE_HALF 1
 #endif
 #define TEX_FORCE_HALF(p) (TEX_SPRITE_HALF && (tileflags[p] & 2))
+static u8 force_full;    /* upgrade_start(): piece_info() picks the full-res copy of a tile that has a half-res one */
+static u8 preloading;    /* tex_preload_list(): slots are stamped as used just outside the active window (begin_load) */
 
 /* returns 1 if the half-resolution copy was selected */
 static int piece_info(int picnum, int piece, int *xoff, int *yoff, int *w, int *h, u32 *sector)
 {
 	if (tilenpieces[picnum] <= 1) {
 		*xoff = *yoff = 0; *w = tilesizx[picnum]; *h = tilesizy[picnum]; *sector = tilesect[picnum];
-		if ((tileflags[picnum] & 1) && (TEX_FORCE_HALF(picnum) || active_texels_now() > VRAM_PRESSURE)) {
+		if (!force_full && (tileflags[picnum] & 1) && (TEX_FORCE_HALF(picnum) || active_texels_now() > VRAM_PRESSURE)) {
 			*w >>= 1; *h >>= 1; *sector = tileaux[picnum];
 			return 1;
 		}
@@ -305,7 +328,8 @@ void tex_init(void)
 	if (!tiledata) fatal("TILEDATA missing");
 	const PakEntry *e = pak_find("PIECES");
 	if (e && DAT_NUMPIECES > 0) pak_read_bytes(e, 0, piecetab, sizeof(PieceRec) * DAT_NUMPIECES);
-	tex_stat_resident = tex_stat_half = 0;
+	tex_stat_resident = tex_stat_half = tex_stat_halfspr = tex_stat_upgrades = 0;
+	ph_n = 0; ph_texels = 0; memset(ph_idx, 0, sizeof(ph_idx));
 	active_texels = 0; active_frame = 0;
 }
 
@@ -336,8 +360,8 @@ static void evict_slot(int s)
 		if (active_frame == texframe && slot_active(sl)) active_texels = active_texels > n ? active_texels - n : 0;
 		shelf_free(sl);
 	}
-	if (sl->piece == 0) tile2slot[sl->picnum] = 0xffff;
-	if (sl->half) tex_stat_half--;
+	if (sl->piece == 0 && tile2slot[sl->picnum] == s) tile2slot[sl->picnum] = 0xffff;   /* (an upgrade copy is not the tile's slot yet) */
+	if (sl->half) { if (tileflags[sl->picnum] & 2) tex_stat_halfspr--; else tex_stat_half--; }
 	sl->state = 0; sl->node = -1;
 	tex_stat_resident--;
 }
@@ -379,6 +403,7 @@ static int reclaim_stale(int cls)
 		if (sl->state != 2 || sl->lock || sl->lastuse + PRESSURE_WINDOW >= texframe || (evict_age > 1 && !sl->lastuse)) bad[p] = 1;
 		used[p] += slot_texels(sl);
 	}
+	for (p = 0; p < ph_n; p++) bad[nodes[ph[p].node].page] = 1;   /* PS1: a page holding placeholders cannot be emptied */
 	for (p = 0; p < NPAGES; p++)
 		if (pclass[p] == cls && !bad[p] && (best < 0 || used[p] < used[best])) best = p;
 	if (best < 0) return 0;
@@ -618,7 +643,7 @@ static int alloc_slot(void)
 /* Prepare a slot + VRAM block for (picnum, piece). Returns slot or -1. */
 static int begin_load(int picnum, int piece, int *stride, int *h, u32 *sector)
 {
-	int xoff, yoff, w, hh, s, half;
+	int xoff, yoff, w, hh, s, half, pre;
 	u32 sec;
 	half = piece_info(picnum, piece, &xoff, &yoff, &w, &hh, &sec);
 	if (w <= 0 || hh <= 0) return -1;
@@ -637,14 +662,20 @@ static int begin_load(int picnum, int piece, int *stride, int *h, u32 *sector)
 		if (n < 0) { PROF_FAIL(0); return -1; }
 		nodes[n].state = 2; nodes[n].slot = s;
 		sl->node = n;
+		sl->sh = force_full;
 	}
 	sl->picnum = picnum; sl->piece = piece; sl->state = 1; sl->lock = 0; sl->half = half;
-	sl->w = w; sl->h = hh; sl->xoff = xoff; sl->yoff = yoff; sl->lastuse = texframe;
-	{ u32 blk = slot_texels(sl); vram_used += blk; active_texels += blk; }
-	if (piece == 0) tile2slot[picnum] = s;
+	/* PS1: a preloaded wall/floor tile has not been drawn yet: stamped just outside the active window (newer than
+	   read-ahead/prefetch tiles, which have lastuse 0), so the preload does not make the working set look big (half-res
+	   decision). Preloaded sprite-class tiles stay "recent": their shelf pages must not be reclaimed for wall tiles
+	   before the first frames have used them (the weapon / enemies' shelf pages starved otherwise, E2L1) */
+	pre = preloading && sl->node >= 0;
+	sl->w = w; sl->h = hh; sl->xoff = xoff; sl->yoff = yoff; sl->lastuse = pre ? texframe - PRESSURE_WINDOW - 1 : texframe;
+	{ u32 blk = slot_texels(sl); vram_used += blk; if (!pre) active_texels += blk; }
+	if (piece == 0 && !force_full) tile2slot[picnum] = s;
 	*stride = piece_stride(w); *h = piece_rows(hh); *sector = sec;
 	tex_stat_resident++;
-	if (half) tex_stat_half++;
+	if (half) { if (tilenpieces[picnum] <= 1 && (tileflags[picnum] & 2)) tex_stat_halfspr++; else tex_stat_half++; }
 	return s;
 }
 
@@ -666,7 +697,7 @@ static void finish_load(int s, int stride, int h) { finish_load_from(s, stride, 
 static void queue_add(int picnum)
 {
 	int next = (qtail + 1) & (QLEN - 1);
-	if ((pendingbit[picnum >> 3] & (1 << (picnum & 7))) || next == qhead) return;
+	if (PH_ONLY(picnum) || (pendingbit[picnum >> 3] & (1 << (picnum & 7))) || next == qhead) return;
 	queue[qtail] = picnum;
 #ifdef PS1_PROF
 	QF(qtail) = (u16)video_vsync_count();
@@ -765,7 +796,7 @@ void tex_prefetch_boot(void)
 int tex_prefetch(int picnum)
 {
 	if ((unsigned)picnum >= MAXTILES || tilesizx[picnum] <= 0 || tilesizy[picnum] <= 0 || tilenpieces[picnum] > 1) return 0;
-	if (tile2slot[picnum] != 0xffff || (pendingbit[picnum >> 3] & (1 << (picnum & 7))) || pf_has(picnum)) return 0;
+	if (tile2slot[picnum] != 0xffff || (pendingbit[picnum >> 3] & (1 << (picnum & 7))) || PH_ONLY(picnum) || pf_has(picnum)) return 0;
 	if (pfn >= PFQ_LEN || !pf_budget) return -1;
 	pf_budget--;
 	pfq[pfn++] = picnum;
@@ -787,6 +818,21 @@ static void pf_issue(void)
 /* cd_done: 0 = read pending, 1 = staged data valid, -1 = CD error (the staging buffer is not valid) */
 static void cd_cb(int ok) { cd_done = ok ? 1 : -1; }
 
+/* PS1: the full-res copy of an upgraded tile (upgrade_start) has arrived: it replaces the half-res slot, which was
+   drawn until now, and takes over its recent-use stamp */
+static void upgrade_commit(int s)
+{
+	Slot *sl = &slots[s];
+	int old = tile2slot[sl->picnum];
+	u32 lu = texframe;
+	sl->sh = 0;
+	if (old != 0xffff && old != s) { lu = slots[old].lastuse; evict_slot(old); }
+	tile2slot[sl->picnum] = s;
+	sl->lastuse = lu;
+	if (active_frame == texframe && slot_active(sl)) active_texels += slot_texels(sl);
+	tex_stat_upgrades++;
+}
+
 /* Complete the in-flight async run once its read has finished; returns 1 when nothing is in flight. */
 static int inflight_finish(void)
 {
@@ -797,13 +843,14 @@ static int inflight_finish(void)
 		int s = run_slot[i];
 		if (cd_done > 0) {
 			finish_load_from(s, piece_stride(slots[s].w), piece_rows(slots[s].h), (const u8 *)staging + run_off[i] * 2048);
+			if (SLOT_UPG(&slots[s])) upgrade_commit(s);
 #ifdef PS1_PROF
 			if (i < nreq && run_qf[i]) { prof_lat += (u16)((u16)video_vsync_count() - run_qf[i]); prof_latn++; }
 #endif
 		} else {   /* PS1: failed read: never mark the tiles valid; free the slots and request the wanted tiles again */
-			int pic = slots[s].picnum;
+			int pic = slots[s].picnum, up = SLOT_UPG(&slots[s]);
 			evict_slot(s);
-			if (i < nreq) queue_tile(pic);
+			if (i < nreq && !up) queue_tile(pic);
 		}
 	}
 	nrun = 0; cd_done = 0;
@@ -854,7 +901,7 @@ void tex_preload_range(int first, int last, int lock)
 /* PS1: preload the tiles of a list (ordered by tex_sector), skipping resident ones, with as few CD reads as
    possible: tiles that lie completely inside the same 32-sector window (gaps allowed) share one read.
    Multi-piece tiles are loaded first, one by one (tex_preload). */
-void tex_preload_list(const short *tiles, int n)
+static void preload_list(const short *tiles, int n)
 {
 	int t = 0, i;
 	while (!inflight_finish()) ;
@@ -869,7 +916,7 @@ void tex_preload_list(const short *tiles, int n)
 		for (; t < n && cnt < MAXRUN; t++) {
 			int pic = tiles[t], xoff, yoff, w, h, secs, stride, hh, s;
 			u32 sec, dummy;
-			if ((unsigned)pic >= MAXTILES || tilesizx[pic] <= 0 || tilesizy[pic] <= 0 || tilenpieces[pic] > 1) continue;
+			if ((unsigned)pic >= MAXTILES || tilesizx[pic] <= 0 || tilesizy[pic] <= 0 || tilenpieces[pic] > 1 || PH_ONLY(pic)) continue;
 			if (find_slot(pic, 0) >= 0) continue;
 			piece_info(pic, 0, &xoff, &yoff, &w, &h, &sec);
 			secs = (piece_stride(w) * piece_rows(h) + 2047) / 2048;
@@ -891,6 +938,13 @@ void tex_preload_list(const short *tiles, int n)
 		for (i = 0; i < cnt; i++)
 			finish_load_from(run[i].slot, piece_stride(slots[run[i].slot].w), piece_rows(slots[run[i].slot].h), (const u8 *)staging + run[i].off * 2048);
 	}
+}
+
+void tex_preload_list(const short *tiles, int n)
+{
+	preloading = 1;
+	preload_list(tiles, n);
+	preloading = 0;
 }
 
 void tex_preload(int picnum)
@@ -990,7 +1044,7 @@ static void start_run(int picnum, u16 qfh)
 			if (x == pfn) ev = evict_count;   /* neighbour read-ahead (below) never evicts */
 			if (x < pfn) { t = pfq[x]; lim = end + 16 > TEX_WIN ? TEX_WIN : end + 16; }
 			else { t = t0 + x - pfn; lim = ra; }
-			if (tilesizx[t] <= 0 || tilesizy[t] <= 0 || tilenpieces[t] > 1 || tile2slot[t] != 0xffff) continue;
+			if (tilesizx[t] <= 0 || tilesizy[t] <= 0 || tilenpieces[t] > 1 || tile2slot[t] != 0xffff || PH_ONLY(t)) continue;
 			if ((piece_info(t, 0, &xo, &yo, &w, &h, &sec) && !TEX_FORCE_HALF(t)) || w <= 0 || h <= 0) continue;
 			secs = (piece_stride(w) * piece_rows(h) + 2047) / 2048;
 			if (sec < lo || (int)(sec - lo) + secs > lim) continue;
@@ -1072,6 +1126,40 @@ static void pick_nearest(int n)
 	}
 }
 
+/* PS1: upgrade path. A wall/floor tile resident at half resolution (loaded under VRAM pressure) is reloaded at full
+   resolution once the working set has stayed below UPG_PCT% of the cache for UPG_FRAMES frames: one tile at a time,
+   the most recently drawn first, when the stream queue is empty and the CD idle, as a read of its own that only
+   evicts tiles unused for PF_AGE frames. tile2slot[] keeps pointing at the half copy (drawn without a gap) until
+   upgrade_commit() swaps the full one in. */
+#define UPG_PCT 45
+#define UPG_FRAMES 60
+#define UPG_USED 60               /* only tiles drawn within this many frames are upgraded */
+static u32 low_frames, upg_wait;  /* frames the working set has been small; no upgrade before frame upg_wait */
+
+static void upgrade_start(void)
+{
+	int s, best = -1, stride, hh, s2, secs, pic;
+	u32 sec;
+	if (low_frames < UPG_FRAMES || texframe < upg_wait) return;
+	for (s = 0; s < MAXSLOTS; s++) {
+		const Slot *sl = &slots[s];
+		if (sl->state != 2 || !sl->half || sl->piece || SLOT_UPG(sl) || (tileflags[sl->picnum] & 2) || sl->lastuse + UPG_USED < texframe) continue;
+		if (best < 0 || sl->lastuse > slots[best].lastuse) best = s;
+	}
+	if (best < 0 || tex_evictable_pct() < TEX_RA_EVICT_PCT) { upg_wait = texframe + UPG_FRAMES; return; }
+	pic = slots[best].picnum;
+	force_full = 1; evict_age = PF_AGE;
+	s2 = begin_load(pic, 0, &stride, &hh, &sec);
+	force_full = 0; evict_age = 1;
+	if (s2 < 0) { upg_wait = texframe + 2 * UPG_FRAMES; return; }
+	mark_old(s2);
+	secs = (stride * hh + 2047) / 2048;
+	nrun = 1; run_slot[0] = s2; run_off[0] = 0; nreq = 0;
+	cd_pos = sec + secs; cd_done = 0;
+	prof_cmds_inc();
+	if (!pak_read_async(tiledata->sector + sec, secs, staging, cd_cb)) { evict_slot(s2); nrun = 0; upg_wait = texframe + 30; }
+}
+
 static void pump(void)
 {
 	if (!inflight_finish()) return;
@@ -1132,45 +1220,121 @@ static void pump(void)
 			return;
 		}
 	}
+	if (!nrun) upgrade_start();
+}
+
+/* PS1: the geometry of a VRAM block (the texture window wraps through it) */
+static inline void ref_node(TexRef *out, const Node *n)
+{
+	int mw, mh;
+	out->bw = 1 << n->lw; out->bh = 1 << n->lh;
+	mw = (~((out->bw >> 3) - 1)) & 31; mh = (~((out->bh >> 3) - 1)) & 31;
+	out->twin = 0xe2000000 | mw | (mh << 5) | (((n->x >> 3) & 31) << 10) | (((n->y >> 3) & 31) << 15);
+	out->tpage = getTPage(1, 0, pages[n->page].cellx, pages[n->page].celly);
+	out->u = n->x; out->v = n->y;
+}
+
+static void ph_free(void)
+{
+	int i, pg;
+	for (i = 0; i < ph_n; i++) {
+		vram_used -= node_texels(ph[i].node);
+		pg = nodes[ph[i].node].page;
+		node_free(ph[i].node);
+		if (nodes[roots[pg]].state == 0) pclass[pg] = 0;
+	}
+	ph_n = 0; ph_texels = 0;
+	memset(ph_idx, 0, sizeof(ph_idx));
+}
+
+/* PS1: level start (loadpics_group, after the tex_flush): read the level's placeholder blob (mkdata.py add_placeholders)
+   with one CD command and upload every quarter-res tile into a locked buddy block. `map` = "E1L1". The 64 KB staging
+   buffer must be free. Placeholders are not slots: tex_flush() frees them. */
+void tex_placeholders_load(const char *map)
+{
+	static const struct { char name[8]; u16 first, nsect, nrec; } maps[] = {
+#define X(n, f, s, r) { n, f, s, r },
+		DAT_PH_MAPS
+#undef X
+	};
+	const PakEntry *grp = pak_find("PHGRP");
+	u8 *buf = (u8 *)staging;
+	u32 i, first = 0, nsect = 0, nrec = 0;
+#ifdef PS1_PROF
+	int t0 = video_vsync_count();
+#endif
+	ph_free();
+	if (!map || !grp) return;
+	for (i = 0; i < sizeof(maps) / sizeof(maps[0]); i++)
+		if (!strncmp(maps[i].name, map, 8)) { first = maps[i].first; nsect = maps[i].nsect; nrec = maps[i].nrec; break; }
+	if (!nsect || nsect > 32 || nrec > MAXPH) return;
+	if (pak_read(grp->sector + first, nsect, buf) < 0) return;
+	for (i = 0; i < nrec; i++) {
+		const u8 *r = buf + i * 8;
+		int t = r[0] | (r[1] << 8), w = r[2], h = r[3];
+		u32 off = r[4] | (r[5] << 8) | (r[6] << 16) | ((u32)r[7] << 24);
+		s16 nd;
+		Node *n;
+		RECT rc;
+		if (t >= MAXTILES || ph_idx[t]) continue;
+		nd = alloc_block(w, h);
+		if (nd < 0) continue;
+		n = &nodes[nd];
+		n->state = 2; n->slot = -1;
+		rc.x = pages[n->page].cellx + (n->x >> 1); rc.y = pages[n->page].celly + n->y; rc.w = piece_stride(w) >> 1; rc.h = piece_rows(h);
+		LoadImage(&rc, (u32 *)(buf + off));
+		DrawSync(0);
+		ph[ph_n].node = nd; ph[ph_n].w = w; ph[ph_n].h = h;
+		ph_idx[t] = ++ph_n;
+		ph_texels += node_texels(nd); vram_used += node_texels(nd);
+	}
+#ifdef PS1_PROF
+	dbg("PROF ph: map %s tiles %d texels %d (%d.%d%% of cache)\n", map, ph_n, (int)ph_texels, (int)(ph_texels * 100 / VRAM_TEXELS), (int)(ph_texels * 1000 / VRAM_TEXELS % 10));
+	dbg("LS: placeholders took %d vsyncs, %d CD bytes\n", video_vsync_count() - t0, (int)(nsect * 2048));
+#endif
 }
 
 __attribute__((optimize("O2")))
-int tex_lookup(int picnum, int piece, TexRef *out)
+static int lookup(int picnum, int piece, TexRef *out, int allow_ph)
 {
 	int s = find_slot(picnum, piece);
 	if (s >= 0 && slots[s].state == 2) {
 		Slot *sl = &slots[s];
-		int pgi, px, py;
 #ifdef PS1_PROF
 		if (sl->lastuse == 0) prof_rahit++;   /* a read-ahead tile used for the first time */
 #endif
 		sl->lastuse = texframe;
-		if (sl->node >= 0) {
-			Node *n = &nodes[sl->node];
-			pgi = n->page; px = n->x; py = n->y;
-			out->bw = 1 << n->lw; out->bh = 1 << n->lh;
-			{
-				int mw = (~((out->bw >> 3) - 1)) & 31, mh = (~((out->bh >> 3) - 1)) & 31;
-				out->twin = 0xe2000000 | mw | (mh << 5) | (((n->x >> 3) & 31) << 10) | (((n->y >> 3) & 31) << 15);
-			}
-		} else {   /* PS1: shelf tile: never wraps (bw/bh can never equal w/h), no texture window */
-			pgi = sl->page; px = sl->sx; py = sl->sy;
+		if (sl->node >= 0) ref_node(out, &nodes[sl->node]);
+		else {   /* PS1: shelf tile: never wraps (bw/bh can never equal w/h), no texture window */
+			out->tpage = getTPage(1, 0, pages[sl->page].cellx, pages[sl->page].celly);
+			out->u = sl->sx; out->v = sl->sy;
 			out->bw = out->bh = 512;
 			out->twin = 0xe2000000;
 		}
-		out->tpage = getTPage(1, 0, pages[pgi].cellx, pages[pgi].celly);
-		out->u = px; out->v = py;
 		out->w = sl->w; out->h = sl->h;
 		out->xoff = sl->xoff; out->yoff = sl->yoff;
 		out->picnum = picnum; out->tw = tilesizx[picnum]; out->th = tilesizy[picnum];
 		out->npieces = tilenpieces[picnum] ? tilenpieces[picnum] : 1;
-		out->half = sl->half;
+		out->shift = sl->half;
 		return 1;
 	}
 	tex_stat_misses++;
+	if (allow_ph && piece == 0 && ph_idx[picnum]) {   /* PS1: the real tile streams in; meanwhile its quarter-res placeholder is drawn */
+		const PhRec *p = &ph[ph_idx[picnum] - 1];
+		ref_node(out, &nodes[p->node]);
+		out->w = p->w; out->h = p->h;
+		out->xoff = out->yoff = 0;
+		out->picnum = picnum; out->tw = tilesizx[picnum]; out->th = tilesizy[picnum];
+		out->npieces = 1;
+		out->shift = 2;
+		if (s < 0) queue_tile(picnum);
+		return 1;
+	}
 	if (s < 0) queue_tile(picnum);
 	return 0;
 }
+
+int tex_lookup(int picnum, int piece, TexRef *out) { return lookup(picnum, piece, out, 1); }
 
 int tex_npieces(int picnum) { return tilenpieces[picnum] ? tilenpieces[picnum] : 1; }
 
@@ -1192,13 +1356,15 @@ int tex_resident(int picnum, int request)
 
 int tex_lookup_sync(int picnum, int piece, TexRef *out)
 {
-	if (tex_lookup(picnum, piece, out)) return 1;
+	if (lookup(picnum, piece, out, 0)) return 1;
 	/* finish any in-flight async load first so the staging buffer is free */
 	while (!inflight_finish()) ;
 	tex_preload(picnum);
-	return tex_lookup(picnum, piece, out);
+	return lookup(picnum, piece, out, 0);
 }
 int tex_vram_used(void) { return vram_used; }
+/* VRAM pages in use as wall/floor (buddy) pages: the level preload stops at a page count (premap.c docacheit) */
+int tex_buddy_pages(void) { int p, n = 0; for (p = 0; p < NPAGES; p++) if (pclass[p] == 1) n++; return n; }
 /* CD sector of the (first piece of the) tile, used to sort preloads and avoid seeks. */
 u32 tex_sector(int picnum) { return tilenpieces[picnum] > 1 ? piecetab[tileaux[picnum]].sector : ((tileflags[picnum] & 1) && TEX_FORCE_HALF(picnum)) ? tileaux[picnum] : tilesect[picnum]; }
 /* Percentage of the cache VRAM that is allocated. */
@@ -1211,6 +1377,9 @@ void tex_frame(void)
 {
 	pump();        /* before texframe++: slots touched by the frame being submitted stay protected */
 	texframe++;
+	if (!(texframe & 7)) {   /* upgrade_start(): how long has the working set been small */
+		if (active_texels_now() * 100 < (u32)VRAM_TEXELS * UPG_PCT) low_frames += 8; else low_frames = 0;
+	}
 #ifdef PS1_PROF
 	prof_report();
 #endif
@@ -1231,6 +1400,8 @@ void tex_flush(void)
 	tex_quiesce();
 	/* PS1: locked slots (fonts, the loading screen art) survive: the level loader keeps drawing them */
 	for (s = 0; s < MAXSLOTS; s++) if (slots[s].state && !slots[s].lock) evict_slot(s);
+	ph_free();
+	low_frames = upg_wait = 0;
 }
 
 void tex_lock(int picnum, int lock)

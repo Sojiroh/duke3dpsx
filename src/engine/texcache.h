@@ -12,12 +12,12 @@ typedef struct {
 	u16 picnum;     /* tile number */
 	u16 tw, th;     /* whole tile size */
 	u8 npieces;
-	u8 half;        /* 1 = texture stored at half resolution: scale u,v by 1/2 */
+	u8 shift;       /* resolution shift: 0 = full, 1 = half-res copy, 2 = quarter-res placeholder (tex_lookup of a streaming tile): scale u,v by 1/(1<<shift) */
 } TexRef;
 
 void tex_init(void);
 void *tex_staging(void);                              /* 64 KB CD staging buffer (free to borrow before tex_init) */
-int tex_lookup(int picnum, int piece, TexRef *out);   /* 1 = resident (marks LRU); 0 = not (queues a load) */
+int tex_lookup(int picnum, int piece, TexRef *out);   /* 1 = resident (marks LRU) or a placeholder is returned (shift 2; the real load is queued); 0 = not (queues a load) */
 int tex_npieces(int picnum);
 int tex_resident(int picnum, int request);           /* 1 = all pieces resident (no LRU touch); request=1 queues a load when missing */
 int tex_lookup_sync(int picnum, int piece, TexRef *out);  /* like tex_lookup but loads synchronously on a miss */
@@ -30,7 +30,8 @@ void tex_frame(void);                                 /* call once per frame (LR
 void tex_quiesce(void);                               /* finish the in-flight streaming read, drop the queue (no new CD reads until a 3D frame) */
 void tex_flush(void);                                 /* evict everything except locked tiles */
 void tex_lock(int picnum, int lock);                  /* keep resident (HUD etc.) */
-extern int tex_stat_resident, tex_stat_misses, tex_stat_loads, tex_stat_half;   /* half = resident half-res tiles */
+extern int tex_stat_resident, tex_stat_misses, tex_stat_loads, tex_stat_half, tex_stat_halfspr, tex_stat_upgrades;   /* half = resident half-res wall/floor tiles, halfspr = half-res sprite-class tiles, upgrades = half-res tiles reloaded at full res */
+void tex_placeholders_load(const char *map);          /* level start, after tex_flush(): upload the level's quarter-res placeholders (map = "E1L1"); uses the staging buffer */
 int tex_active_pct(void);                            /* % of cache VRAM used by the recent working set (half-res decision) */
 int tex_evictable_pct(void);                         /* % of the cache VRAM that is free or in unlocked slots unused for ~90 frames (gates read-ahead/prefetch) */
 void tex_prefetch_begin(void);                       /* forget the prefetch wish list (the player moved to another sector) */
@@ -40,4 +41,5 @@ void tex_prefetch_sector(short sectnum);             /* engine.c: collect the ti
 #ifdef PS1_PROF
 extern int tex_stat_halfloads, tex_stat_oldhalf;     /* debug: half-res loads actually chosen / chosen by the old vram_used rule */
 #endif
+int tex_buddy_pages(void);                          /* pages in use as wall/floor (buddy) pages */
 int tex_vram_used(void);                             /* resident block texels */

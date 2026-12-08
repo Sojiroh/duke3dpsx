@@ -20,7 +20,11 @@ volatile long totalclock;
 static void vsync_cb(void)
 {
 	vsyncs++;
+#ifdef PS1_FREEZE
+	{ extern int ps1_frozen; if (!ps1_frozen) totalclock += 2; }   /* debug: frozen world, see game.c */
+#else
 	totalclock += 2; /* 59.94 Hz * 2 ~= Build's 120 Hz TICRATE */
+#endif
 	pak_tick();      /* async CD read watchdog (pak.c) */
 }
 
