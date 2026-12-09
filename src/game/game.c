@@ -434,6 +434,221 @@ adduserquote(char *daquote)
 
 static int ps1_inframe;   /* main loop is between the start of an iteration and nextpage() */
 
+#ifdef PS1_TOUR
+/* PS1 tour (tools/tour.py): -DPS1_TOUR=1 boots into level PS1_TOUR_START (1..30: E1L1-8, E2L1-11, E3L1-11; default 1),
+   god mode, and visits about TOUR_STOPS sectors per level (every k-th sector, at a point verified with inside()),
+   8 headings x 4 frames each, then moves on to the next level through newgame()+enterlevel() and prints
+   "TOUR DONE" after the last one (-DPS1_TOUR_ONLY=n does the single level n).  Per level it prints
+   "TOUR STOP ..." per stop, "TOUR <map> key=value ..." and "TOUR TOP ..." (see tour_report()). */
+#ifndef PS1_TOUR_START
+#define PS1_TOUR_START 1
+#endif
+#ifdef PS1_TOUR_ONLY
+#define TOUR_FIRST PS1_TOUR_ONLY
+#define TOUR_LAST  PS1_TOUR_ONLY
+#else
+#define TOUR_FIRST PS1_TOUR_START
+#define TOUR_LAST  30
+#endif
+#define TOUR_STOPS    50
+#define TOUR_HEADINGS 8
+#define TOUR_HFRAMES  4
+/* initialised data: tools/tour.py patches these two words in a copy of the .exe to resume a sweep without rebuilding */
+int tour_first = TOUR_FIRST, tour_last = TOUR_LAST;
+extern int rend_dropped_3d;
+extern int tex_vram_pct(void);
+
+static struct {
+    int n, live, stop, sect, head, hf, nextsect, k, skipped;
+    long x, y;
+    unsigned frames, rmax, rsum, wmax;
+    int rmx, rmy, rms, rma, rmstop, wmx, wmy, wms, wma, wmstop;
+    int minfree, drops, lastdrop, maxspr, maxsort, maxscans, vram, eol, healed;
+} tr;
+static unsigned tour_t0, tour_rooms;
+
+static void tour_select(int n)
+{
+    int m = n-1;
+    tr.n = n;
+    ud.m_volume_number = ud.volume_number = m < 8 ? 0 : m < 19 ? 1 : 2;
+    ud.m_level_number = ud.level_number = m < 8 ? m : m < 19 ? m-8 : m-19;
+    ud.m_player_skill = ud.player_skill = 2;
+    ud.warp_on = 1;
+}
+
+/* after enterlevel(): start the sweep of the level just loaded */
+static void tour_loaded(void)
+{
+    int n = tr.n;
+    memset(&tr,0,sizeof(tr));
+    tr.n = n;
+    tr.live = 1;
+    tr.stop = -1;
+    tr.k = (numsectors+TOUR_STOPS-1)/TOUR_STOPS;
+    tr.minfree = 0x7fffffff;
+    tr.lastdrop = rend_dropped_3d;
+    ud.god = 1;
+    dbg("TOUR START E%dL%d n=%d map=%s sectors=%d walls=%d step=%d\n",ud.volume_number+1,ud.level_number+1,n,
+        level_file_names[ud.volume_number*11+ud.level_number],(int)numsectors,(int)numwalls,tr.k);
+}
+
+static void tour_report(int aborted)
+{
+    dbg("TOUR E%dL%d n=%d frames=%u stops=%d skipped=%d sectors=%d rmax=%u rmax_x=%d rmax_y=%d rmax_sect=%d rmax_ang=%d rmax_stop=%d rmean=%u rwarm=%u minfree=%d drops=%d maxspr=%d maxsort=%d maxscans=%d vram=%d eol=%d healed=%d aborted=%d\n",
+        ud.volume_number+1,ud.level_number+1,tr.n,tr.frames,tr.stop+1,tr.skipped,(int)numsectors,tr.rmax,tr.rmx,tr.rmy,tr.rms,tr.rma,tr.rmstop,
+        tr.frames ? tr.rsum/tr.frames : 0,tr.wmax,tr.frames ? tr.minfree : 0,tr.drops,tr.maxspr,tr.maxsort,tr.maxscans,tr.vram,tr.eol,tr.healed,aborted);
+    if(tr.frames)
+        dbg("TOUR TOP E%dL%d n=%d ticks=%u x=%d y=%d sect=%d ang=%d stop=%d\n",
+            ud.volume_number+1,ud.level_number+1,tr.n,tr.wmax,tr.wmx,tr.wmy,tr.wms,tr.wma,tr.wmstop);
+}
+
+/* teleport the player to (x,y) in sector s as the game's own teleporter does, and keep every cached copy consistent */
+static void tour_teleport(int s, long x, long y)
+{
+    struct player_struct *p = &ps[myconnectindex];
+    short j = p->i;
+    long cz, fz, z;
+
+    getzsofslope(s,x,y,&cz,&fz);
+    z = fz-PHEIGHT;
+    if(z < cz+(4<<8)) z = cz+(4<<8);
+    if(z > fz-(4<<8)) z = (cz+fz)>>1;
+    p->bobposx = p->oposx = p->posx = x;
+    p->bobposy = p->oposy = p->posy = y;
+    p->oposz = p->posz = z;
+    p->posxv = p->posyv = p->poszv = 0;
+    p->truefz = fz; p->truecz = cz;
+    changespritesect(j,s);
+    sprite[j].x = x; sprite[j].y = y; sprite[j].z = z+PHEIGHT;
+    hittype[j].bposx = x; hittype[j].bposy = y; hittype[j].bposz = z+PHEIGHT;
+    hittype[j].floorz = fz; hittype[j].ceilingz = cz;
+    p->cursectnum = s;
+}
+
+/* next sector of the sweep with a usable point: 1 = player teleported there */
+static int tour_next_stop(void)
+{
+    int s, j, n, w;
+    long ax, ay, x, y;
+
+    for(s=tr.nextsect;s<numsectors;s+=tr.k)
+    {
+        w = sector[s].wallptr; n = sector[s].wallnum;
+        if(n <= 0) { tr.skipped++; continue; }
+        ax = ay = 0;
+        for(j=0;j<n;j++) { ax += wall[w+j].x; ay += wall[w+j].y; }
+        ax /= n; ay /= n;
+        x = ax; y = ay;
+        if(!inside(x,y,s))
+        {
+            for(j=0;j<n;j++)
+            {
+                x = (wall[w+j].x+ax)>>1; y = (wall[w+j].y+ay)>>1;
+                if(inside(x,y,s)) break;
+            }
+            if(j == n) { tr.skipped++; continue; }
+        }
+        tr.nextsect = s+tr.k;
+        tr.stop++;
+        tr.sect = s; tr.x = x; tr.y = y; tr.head = 0; tr.hf = 0;
+        tour_teleport(s,x,y);
+        dbg("TOUR STOP E%dL%d %d sect=%d x=%d y=%d\n",ud.volume_number+1,ud.level_number+1,tr.stop,s,(int)x,(int)y);
+        return 1;
+    }
+    return 0;
+}
+
+/* level swept: report and start the next one (1 = a new level was entered, the caller restarts its loop) */
+static int tour_advance(void)
+{
+    tour_report(0);
+    tr.live = 0;
+    if(tr.n >= tour_last) { dbg("TOUR DONE\n"); return 0; }
+    tour_select(tr.n+1);
+    ps1_inframe = 0;
+    ready2send = 0;
+    PF_SKIP();
+    newgame(ud.m_volume_number,ud.m_level_number,ud.m_player_skill);
+    enterlevel(MODE_GAME);
+    tour_loaded();
+    return 1;
+}
+
+/* a level ended (exit switch, death) on its own: put the tour level back instead of showing the bonus screen */
+static void tour_eol_guard(void)
+{
+    if(!tr.live || !(ps[myconnectindex].gm&(MODE_EOL|MODE_RESTART))) return;
+    tr.eol++;
+    dbg("TOUR ANOMALY E%dL%d stop %d sect=%d: level end/restart requested (gm=%d)\n",ud.volume_number+1,ud.level_number+1,tr.stop,tr.sect,(int)ps[myconnectindex].gm);
+    ps[myconnectindex].gm = MODE_GAME;
+    tour_select(tr.n);
+    ud.warp_on = 0;
+    ud.from_bonus = 0;
+    ud.eog = 0;
+}
+
+/* once per frame before the 3D pass: 1 = a new level was entered */
+static int tour_pre(void)
+{
+    struct player_struct *p = &ps[myconnectindex];
+
+    if(tr.n) ud.god = 1;
+    if(!tr.live) return 0;
+    if(sprite[p->i].extra < max_player_health) { sprite[p->i].extra = max_player_health; p->last_extra = max_player_health; tr.healed++; }
+    if(tr.hf >= TOUR_HFRAMES) { tr.head++; tr.hf = 0; if(tr.head < TOUR_HEADINGS) dbg("TOUR H %d\n",tr.head); }
+    if(tr.stop < 0 || tr.head >= TOUR_HEADINGS)
+        if(!tour_next_stop()) return tour_advance();
+    p->ang = p->oang = tr.head*(2048/TOUR_HEADINGS);
+    return 0;
+}
+
+static void tour_after_rooms(void)
+{
+    if(tr.live && numscans > tr.maxscans) tr.maxscans = numscans;
+}
+
+static void tour_after_sprites(void)
+{
+    if(tr.live && spritesortcnt > tr.maxsort) tr.maxsort = spritesortcnt;
+}
+
+/* after the whole frame was built, before nextpage() */
+static void tour_post(void)
+{
+    int q, u = 0, f, v;
+    unsigned t = tour_rooms;
+
+    if(!tr.live || tr.stop < 0) return;
+    tr.frames++;
+    tr.rsum += t;
+    if(t > tr.rmax) { tr.rmax = t; tr.rmx = tr.x; tr.rmy = tr.y; tr.rms = tr.sect; tr.rma = tr.head*(2048/TOUR_HEADINGS); tr.rmstop = tr.stop; }
+    if(tr.head > 0 && t > tr.wmax) { tr.wmax = t; tr.wmx = tr.x; tr.wmy = tr.y; tr.wms = tr.sect; tr.wma = tr.head*(2048/TOUR_HEADINGS); tr.wmstop = tr.stop; }
+    f = prim_end-prim_cur;
+    if(f < tr.minfree) tr.minfree = f;
+    /* rend_dropped_3d is zeroed by the PROF report every 120 frames */
+    tr.drops += rend_dropped_3d >= tr.lastdrop ? rend_dropped_3d-tr.lastdrop : rend_dropped_3d;
+    tr.lastdrop = rend_dropped_3d;
+    for(q=0;q<MAXSPRITES;q++) if(sprite[q].statnum != MAXSTATUS) u++;
+    if(u > tr.maxspr) tr.maxspr = u;
+    v = tex_vram_pct();
+    if(v > tr.vram) tr.vram = v;
+    tr.hf++;
+}
+
+/* gameexit() during the tour (longjmp to duke_main): give up that level and go on with the next one.
+   1 = another level follows (ud.warp_on makes duke_main enter it) */
+static int tour_recover(void)
+{
+    dbg("TOUR ANOMALY gameexit/restart in level n=%d stop %d sect=%d\n",tr.n,tr.stop,tr.sect);
+    tour_report(1);
+    tr.live = 0;
+    if(tr.n >= tour_last) { dbg("TOUR DONE\n"); return 0; }
+    tour_select(tr.n+1);
+    return 1;
+}
+#endif
+
 void getpackets(void)
 {
     /* PS1: single player only, there is no network/serial link.  This is called from every busy-wait
@@ -2295,7 +2510,13 @@ void displayrooms(short snum,long smoothratio)
         se40code(s->x,s->y,s->z,cang,s->yvel,smoothratio);
 
         drawrooms(s->x,s->y,s->z-(4<<8),cang,s->yvel,s->sectnum);
+#ifdef PS1_TOUR
+        tour_after_rooms();
+#endif
         animatesprites(s->x,s->y,cang,smoothratio);
+#ifdef PS1_TOUR
+        tour_after_sprites();
+#endif
         drawmasks();
     }
     else
@@ -2418,8 +2639,14 @@ void displayrooms(short snum,long smoothratio)
         tex_prefetch_sector(sect);   /* PS1: stream in the tiles of the neighbouring sectors while the CD is idle */
         PFS_MARK();
         drawrooms(cposx,cposy,cposz,cang,choriz,sect);
+#ifdef PS1_TOUR
+        tour_after_rooms();
+#endif
         PFS_LAP(0);
         animatesprites(cposx,cposy,cang,smoothratio);
+#ifdef PS1_TOUR
+        tour_after_sprites();
+#endif
         PFS_LAP(1);
         drawmasks();
         PFS_LAP(2);
@@ -6315,6 +6542,11 @@ int duke_main(void)
     ud.m_level_number = ud.level_number = (PS1_WARP%10)-1;
     ud.m_player_skill = ud.player_skill = 2;
 #endif
+#ifdef PS1_TOUR
+    ud.m_player_skill = ud.player_skill = 2;
+    tour_select(tour_first);
+    dbg("TOUR BEGIN first=%d last=%d\n",tour_first,tour_last);
+#endif
 
     Startup();
 
@@ -6343,6 +6575,9 @@ int duke_main(void)
         ps1_inframe = 0;     /* quit is reached through menus() inside displayrest, with ps1_inframe set */
         ud.warp_on = 0;
         ud.eog = 0;
+#ifdef PS1_TOUR
+        ud.warp_on = tour_recover();   /* the tour goes on with the next level instead of the title screen */
+#endif
         ps[myconnectindex].gm = 0;
         screenpeek = myconnectindex;
         display_mirror = 0;
@@ -6360,6 +6595,9 @@ int duke_main(void)
     {
         newgame(ud.m_volume_number,ud.m_level_number,ud.m_player_skill);
         enterlevel(MODE_GAME);
+#ifdef PS1_TOUR
+        tour_loaded();
+#endif
     }
     else vscrn();
 
@@ -6415,6 +6653,10 @@ int duke_main(void)
         PFS_LAP(4);
         PF_LAP(0);
 
+#ifdef PS1_TOUR
+        tour_eol_guard();
+        if(tour_pre()) continue;
+#endif
         if( ps[myconnectindex].gm&MODE_EOL || ps[myconnectindex].gm&MODE_RESTART )
         {
             ps1_inframe = 0;
@@ -6468,7 +6710,13 @@ int duke_main(void)
 
         PF_LAP(1);
         rend_2d_async((ps[myconnectindex].gm&MODE_MENU) == 0 && ud.show_help == 0);   /* PS1: in-game overlays never block on CD loads */
+#ifdef PS1_TOUR
+        tour_t0 = prof_now();
+#endif
         displayrooms(screenpeek,i);
+#ifdef PS1_TOUR
+        tour_rooms = (prof_now()-tour_t0)&0xffff;
+#endif
         PF_LAP(2);
         displayrest(i);
         ps1_inframe = 0;
@@ -6481,6 +6729,9 @@ int duke_main(void)
         if(ps[myconnectindex].gm&MODE_DEMO)
             goto MAIN_LOOP_RESTART;
 
+#ifdef PS1_TOUR
+        tour_post();
+#endif
         nextpage();
         PF_LAP(4);
         PF_REPORT();

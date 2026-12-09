@@ -62,6 +62,7 @@ static int sound_register2(unsigned short num, int quiet)
 
     if(sfxstate[num] == 1) return 1;
     if(sfxstate[num] == 2) return 0;
+    if(sounds[num][0] == 0) { sfxstate[num] = 2; return 0; }   /* PS1: undefined sound slot: nothing to look up or report */
 
     for(k=0;k<15 && sounds[num][k];k++)
         name[k] = (sounds[num][k] >= 'a' && sounds[num][k] <= 'z') ? sounds[num][k]-32 : sounds[num][k];

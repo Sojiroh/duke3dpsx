@@ -898,52 +898,93 @@ void tex_preload_range(int first, int last, int lock)
 	}
 }
 
-/* PS1: preload the tiles of a list (ordered by tex_sector), skipping resident ones, with as few CD reads as
-   possible: tiles that lie completely inside the same 32-sector window (gaps allowed) share one read.
-   Multi-piece tiles are loaded first, one by one (tex_preload). */
-static void preload_list(const short *tiles, int n)
+/* PS1: preload of a tile list (docacheit), with as few and as short CD seeks as possible.  The half/full-res choice of a tile is
+   only made when its slot is allocated (begin_load: it depends on the pressure at that moment), so the sector that is really
+   read is only known then, and the full-res and half-res copies of the level group lie in different disc regions.  The slots
+   are therefore allocated in list order as before (same tiles, same choices, same budget accounting) but the reads are
+   deferred: up to PRE_MAX tiles are collected over several tex_preload_list() calls and then read in disc order, tiles that lie
+   completely inside the same 32-sector window (gaps allowed) share one read.  tex_preload_flush() must follow the last call. */
+#define PRE_MAX 64
+static struct { u32 sec; s16 slot; u8 secs; } pre_q[PRE_MAX];
+static int pre_n;
+static u32 pre_queued, pre_done;   /* sectors queued / read since the last tex_preload_flush() (the loading bar) */
+void (*tex_preload_progress)(unsigned done, unsigned queued);   /* called after every read of a flush */
+
+static void preload_run(void)
 {
-	int t = 0, i;
-	while (!inflight_finish()) ;
-	for (i = 0; i < n; i++) {
-		int pic = tiles[i];
-		if ((unsigned)pic < MAXTILES && tilesizx[pic] > 0 && tilesizy[pic] > 0 && tilenpieces[pic] > 1) tex_preload(pic);
+	int t = 0, i, j;
+	for (i = 1; i < pre_n; i++) {   /* insertion sort by sector (stable) */
+		typeof(pre_q[0]) e = pre_q[i];
+		for (j = i - 1; j >= 0 && pre_q[j].sec > e.sec; j--) pre_q[j + 1] = pre_q[j];
+		pre_q[j + 1] = e;
 	}
-	while (t < n) {
-		struct { s16 slot; u8 off; } run[MAXRUN];
-		int cnt = 0, end = 0;
-		u32 base = 0;
-		for (; t < n && cnt < MAXRUN; t++) {
-			int pic = tiles[t], xoff, yoff, w, h, secs, stride, hh, s;
-			u32 sec, dummy;
-			if ((unsigned)pic >= MAXTILES || tilesizx[pic] <= 0 || tilesizy[pic] <= 0 || tilenpieces[pic] > 1 || PH_ONLY(pic)) continue;
-			if (find_slot(pic, 0) >= 0) continue;
-			piece_info(pic, 0, &xoff, &yoff, &w, &h, &sec);
-			secs = (piece_stride(w) * piece_rows(h) + 2047) / 2048;
-			if (cnt > 0 && (sec < base || sec + secs > base + TEX_WIN)) break;   /* start a new run */
-			s = begin_load(pic, 0, &stride, &hh, &dummy);
-			if (s < 0) { if (cnt == 0) return; break; }
-			if (cnt == 0) base = dummy;
-			else if (dummy < base || dummy + (stride * hh + 2047) / 2048 > base + TEX_WIN) { evict_slot(s); break; }
-			run[cnt].slot = s; run[cnt].off = dummy - base;
-			if ((int)(dummy - base) + (stride * hh + 2047) / 2048 > end) end = dummy - base + (stride * hh + 2047) / 2048;
-			cnt++;
+	while (t < pre_n) {
+		u32 base = pre_q[t].sec;
+		int end = 0;
+		for (j = t; j < pre_n; j++) {
+			int e = (int)(pre_q[j].sec - base) + pre_q[j].secs;
+			if (j > t && e > TEX_WIN) break;
+			if (e > end) end = e;
 		}
-		if (cnt == 0) continue;
 		prof_cmds_inc();
 		if (pak_read(tiledata->sector + base, end, staging) < 0) {
-			for (i = 0; i < cnt; i++) evict_slot(run[i].slot);
+			for (i = t; i < pre_n; i++) evict_slot(pre_q[i].slot);
+			pre_n = 0;
 			return;
 		}
-		for (i = 0; i < cnt; i++)
-			finish_load_from(run[i].slot, piece_stride(slots[run[i].slot].w), piece_rows(slots[run[i].slot].h), (const u8 *)staging + run[i].off * 2048);
+		for (i = t; i < j; i++) {
+			int s = pre_q[i].slot;
+			finish_load_from(s, piece_stride(slots[s].w), piece_rows(slots[s].h), (const u8 *)staging + (pre_q[i].sec - base) * 2048);
+			pre_done += pre_q[i].secs;
+		}
+		if (tex_preload_progress) tex_preload_progress(pre_done, pre_queued);
+		t = j;
 	}
+	pre_n = 0;
+}
+
+void tex_preload_flush(void)
+{
+	preload_run();
+	pre_queued = pre_done = 0;
+}
+
+/* allocate (picnum, piece) and queue its read; 0 = no room (nothing queued) */
+static int preload_queue(int pic, int piece)
+{
+	int stride, h, s;
+	u32 sec;
+	if (pre_n == PRE_MAX) preload_run();
+	s = begin_load(pic, piece, &stride, &h, &sec);
+	if (s < 0 && pre_n > 0) {   /* the loading slots cannot be evicted: read them, then try again */
+		preload_run();
+		s = begin_load(pic, piece, &stride, &h, &sec);
+	}
+	if (s < 0) return 0;
+	pre_q[pre_n].sec = sec; pre_q[pre_n].slot = s; pre_q[pre_n].secs = (stride * h + 2047) / 2048;
+	pre_queued += pre_q[pre_n].secs;
+	pre_n++;
+	return 1;
 }
 
 void tex_preload_list(const short *tiles, int n)
 {
+	int i, p;
 	preloading = 1;
-	preload_list(tiles, n);
+	while (!inflight_finish()) ;
+	for (i = 0; i < n; i++) {   /* multi-piece tiles (global TILEDATA, sorted in with the rest when flushed) */
+		int pic = tiles[i], np;
+		if ((unsigned)pic >= MAXTILES || tilesizx[pic] <= 0 || tilesizy[pic] <= 0 || tilenpieces[pic] <= 1) continue;
+		np = tilenpieces[pic];
+		for (p = 0; p < np; p++)
+			if (find_slot(pic, p) < 0 && !preload_queue(pic, p)) break;
+	}
+	for (i = 0; i < n; i++) {
+		int pic = tiles[i];
+		if ((unsigned)pic >= MAXTILES || tilesizx[pic] <= 0 || tilesizy[pic] <= 0 || tilenpieces[pic] > 1 || PH_ONLY(pic)) continue;
+		if (find_slot(pic, 0) >= 0) continue;
+		if (!preload_queue(pic, 0)) break;
+	}
 	preloading = 0;
 }
 
@@ -1265,8 +1306,13 @@ void tex_placeholders_load(const char *map)
 #endif
 	ph_free();
 	if (!map || !grp) return;
-	for (i = 0; i < sizeof(maps) / sizeof(maps[0]); i++)
-		if (!strncmp(maps[i].name, map, 8)) { first = maps[i].first; nsect = maps[i].nsect; nrec = maps[i].nrec; break; }
+	for (i = 0; i < sizeof(maps) / sizeof(maps[0]); i++) {
+		{   /* exact compare (the SDK's strncmp stops at the end of either string: "E2L1" would match "E2L10") */
+			const char *a = maps[i].name, *b = map;
+			while (*a && *a == *b) { a++; b++; }
+			if (*a == *b) { first = maps[i].first; nsect = maps[i].nsect; nrec = maps[i].nrec; break; }
+		}
+	}
 	if (!nsect || nsect > 32 || nrec > MAXPH) return;
 	if (pak_read(grp->sector + first, nsect, buf) < 0) return;
 	for (i = 0; i < nrec; i++) {
@@ -1390,6 +1436,11 @@ void tex_frame(void)
 void tex_quiesce(void)
 {
 	while (!inflight_finish()) ;
+	{   /* an aborted level load: tiles allocated by tex_preload_list() but not read yet must not stay half loaded */
+		int i;
+		for (i = 0; i < pre_n; i++) evict_slot(pre_q[i].slot);
+		pre_n = 0; pre_queued = pre_done = 0;
+	}
 	qhead = qtail = nprio = 0; pfn = 0; pf_boot_pending = 1;
 	memset(pendingbit, 0, sizeof(pendingbit));
 }

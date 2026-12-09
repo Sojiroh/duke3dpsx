@@ -47,6 +47,22 @@ class Pack:
         assert len(name) <= 15, name
         self.entries.append((name.upper(), bytes(data), aux))
 
+    def layout(self, maps):
+        """Disc order of the entries (names and formats are unchanged; only the sectors differ).  A level load reads, in this
+        sequence: the map, its TILEMAP_<map>, its blob of PHGRP, the SNDMAP index and the group in SNDGRP, then tiles from TILEDATA.
+        So each map is followed by its TILEMAP (E1L1 last, right before PHGRP, whose first blob is E1L1's), then PHGRP, SNDMAP,
+        SNDGRP and TILEDATA; everything else keeps its relative order behind them."""
+        def num(m):
+            mm = re.match(r"E(\d+)L(\d+)", m)
+            return (int(mm.group(1)), int(mm.group(2))) if mm else (99, 0)
+        order = ["PALS", "TABLES", "TILEIDX", "PIECES"]
+        for m in sorted(maps, key=num, reverse=True):
+            order += [m.upper(), "TILEMAP_" + m.upper()[:-4]]
+        order += ["PHGRP", "SNDMAP", "SNDGRP", "TILEDATA"]
+        rank = {n: i for i, n in enumerate(order)}
+        assert len(rank) == len(order)
+        self.entries.sort(key=lambda e: rank.get(e[0], len(order)))   # stable: the rest keeps its order
+
     def write(self, path):
         dirsize = align(8 + 4 + 32 * len(self.entries))
         off = dirsize
@@ -799,6 +815,7 @@ def main():
         pack.add(name, g.read(name))
     add_music(g, pack, sf2)
     add_sound_group(g, pack, add_sounds(g, pack))
+    pack.layout([m for m in g.names(".MAP")])
     pack.add("DUKE3D.BIN", g.read("DUKE3D.BIN"))
 
     table = pack.write(os.path.join(outdir, "DUKE.DAT"))

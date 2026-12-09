@@ -23,7 +23,9 @@ int tex_resident(int picnum, int request);           /* 1 = all pieces resident 
 int tex_lookup_sync(int picnum, int piece, TexRef *out);  /* like tex_lookup but loads synchronously on a miss */
 void tex_preload(int picnum);
 void tex_preload_range(int first, int last, int lock);  /* single-piece tiles, batched CD reads, optionally locked resident */                         /* synchronous load of all pieces */
-void tex_preload_list(const short *tiles, int n);       /* tiles ordered by tex_sector: resident ones skipped, same-window tiles share one CD read */
+void tex_preload_list(const short *tiles, int n);       /* ordered list: slots are allocated now (resident ones skipped), the CD reads are deferred and issued in disc order */
+void tex_preload_flush(void);                           /* read what tex_preload_list() deferred (call after the last list) */
+extern void (*tex_preload_progress)(unsigned done, unsigned queued);   /* optional: sectors read / queued so far, after every read of a flush */
 u32 tex_sector(int picnum);                             /* CD sector of the tile (preload ordering) */
 int tex_vram_pct(void);                                /* % of cache VRAM in use */
 void tex_frame(void);                                 /* call once per frame (LRU tick + streaming pump) */

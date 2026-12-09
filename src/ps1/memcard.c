@@ -50,6 +50,7 @@ static void slot_name(char *dst, int slot, int alt)
 extern void fx_quiesce(void);   /* spu_fx.c: sound-effect sample read in flight / queued play requests */
 static void quiesce(void)
 {
+	pak_stream_end();   /* a loading screen keeps the CD drive reading (pak.c stream mode): pause it before the card is touched */
 	fx_quiesce();
 	int t = video_vsync_count();
 	while (pak_busy() && video_vsync_count() - t < 180)
@@ -64,6 +65,7 @@ static int held;
 static void hold_irqs(void)
 {
 	if (held) return;
+	pak_stream_lock(1);   /* no CD interrupts while a card file is open (loadscreen_stage() turns the stream mode on again later) */
 	music_hold();
 	held_mask = IRQ_MASK & IRQ_T2;
 	IRQ_MASK &= ~IRQ_T2;
@@ -75,6 +77,7 @@ static void release_irqs(void)
 	IRQ_MASK |= held_mask;
 	held = 0;
 	music_resume();
+	pak_stream_lock(0);
 }
 
 void mc_init(void)

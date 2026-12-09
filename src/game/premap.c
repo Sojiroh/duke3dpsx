@@ -55,6 +55,8 @@ void cachespritenum(short i)
 
 extern void tex_flush(void);
 extern void tex_preload_list(const short *tiles, int n);
+extern void tex_preload_flush(void);
+extern void (*tex_preload_progress)(unsigned done, unsigned queued);
 extern void tex_preload_range(int first, int last, int lock);
 extern void video_wait_gpu(void);
 extern int tex_vram_pct(void);
@@ -158,6 +160,14 @@ extern int tex_buddy_pages(void);
 #define PRELOAD_BUDDY_PAGES 8   /* of 12 VRAM pages (the base build ended its preload on 8 buddy + 4 shelf pages) */
 #define PRELOAD_MAX 400         /* >= the most tiles any map requests (353, E3L8) */
 
+/* PS1: tex_preload_list() allocates the tiles at once and reads them later (tex_preload_flush); the loading bar follows the reads:
+   read/queued sectors, scaled by the fraction of the preload that has been allocated so far */
+static int pre_f;
+static void pre_progress(unsigned done, unsigned queued)
+{
+    if(queued) loadscreen_progress((unsigned long)done*pre_f/queued,100);
+}
+
 void docacheit(void)
 {
     /* PS1: load the tiles marked by tloadtile() in CD sector order (no back-and-forth seeks), up to a
@@ -186,6 +196,8 @@ void docacheit(void)
 
     /* PS1: the list is in disc order and the level group stores the tiles contiguously, so tex_preload_list()
        reads runs of neighbouring tiles with one CD command; done in chunks to honour the VRAM budget */
+    pre_f = 1;
+    tex_preload_progress = pre_progress;
     for(i=0;i<n;)
     {
         /* PS1: also stop at PRELOAD_BUDDY_PAGES wall/floor pages: full-res walls and the placeholders scatter over more
@@ -198,9 +210,12 @@ void docacheit(void)
            nearer; the bar follows the larger of the two fractions */
         pct = (int)(i*100/n);
         k = cap > base ? (tex_vram_pct()-base)*100/(cap-base) : 100;
-        loadscreen_progress(k > pct ? k : pct,100);
+        pre_f = k > pct ? k : pct;   /* the allocation fraction: the bar follows the reads (tex_preload_progress), scaled by it */
         getpackets();
     }
+    pre_f = 100;
+    tex_preload_flush();           /* the CD reads of the tiles allocated above (texcache.c: issued in disc order, 64 tiles at a time) */
+    tex_preload_progress = 0;
     loadscreen_progress(1,1);
     dbg("docacheit: %ld tiles requested, vram %d%%\n", n, tex_vram_pct());
 

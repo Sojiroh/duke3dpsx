@@ -89,6 +89,7 @@ void loadscreen_begin(const char *line1, const char *line2, int showpic)
     video_wait_gpu();
     tex_quiesce();                    /* no streaming read may start (or use the staging buffer) while the screen is up */
     fx_quiesce();                     /* ... nor a sound-effect sample read (fx_man.h) */
+    pak_stream_begin();               /* the synchronous reads below the loading screen keep the drive reading (pak.c) */
     if(showpic)
     {
         tex_preload(LOADSCREEN);      /* resident and locked: the redraws below never read the CD */
@@ -120,8 +121,10 @@ void loadscreen_stage(int end_pct, unsigned long expected_bytes)
     if(!ls_active) return;
 #ifdef PS1_PROF
     dbg("LS: stage -> %d%% took %d vsyncs, %lu CD bytes (screen %d%%)\n",ls_end,video_vsync_count()-ls_t0,ls_bytes,ls_pct);
+    pak_log_report();
     ls_t0 = video_vsync_count(); ls_bytes = 0;
 #endif
+    pak_stream_begin();            /* a card access since the last stage has ended the stream mode */
     loadscreen_set(ls_end);        /* the previous stage is over */
     ls_start = ls_end > ls_pct ? ls_end : ls_pct;
     ls_end = end_pct > ls_start ? end_pct : ls_start;
@@ -140,7 +143,9 @@ void loadscreen_end(void)
     if(!ls_active) return;
 #ifdef PS1_PROF
     dbg("LS: stage -> %d%% took %d vsyncs, %lu CD bytes (screen %d%%)\n",ls_end,video_vsync_count()-ls_t0,ls_bytes,ls_pct);
+    pak_log_report();
 #endif
+    pak_stream_end();              /* from here on every read is one classic command sequence again (the streamer, music, sfx) */
     loadscreen_set(100);
     pak_progress = 0;
     ls_active = 0;

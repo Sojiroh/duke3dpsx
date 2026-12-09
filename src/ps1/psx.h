@@ -45,6 +45,8 @@ static inline void prim_link(void *prim)    /* append to this frame's draw list 
 void video_flip(void);              /* submit list, swap buffers (waits for GPU + vsync) */
 void video_wait_gpu(void);          /* wait until the GPU queue is empty */
 void video_represent(int on, int abr, int r, int g, int b);  /* draw the last presented list again with a tint overlay (see video.c) */
+void *video_scratch_begin(int bytes);  /* borrow the top `bytes` of a primitive buffer as scratch RAM (NULL: not possible now); prim_end drops below it */
+void video_scratch_end(void);           /* give it back (primitive buffers are full size again) */
 void video_mark_overlay(void);      /* call right before appending the frame's tint overlay (see video_represent) */
 int video_frame(void);              /* frames flipped so far */
 int video_list_bytes(void);         /* bytes used in the current list (stats) */
@@ -72,6 +74,16 @@ extern void (*pak_progress)(unsigned long bytes);
 int pak_busy(void);
 void pak_tick(void);                /* vblank IRQ: async read timeout watchdog */
 int pak_read_bytes(const PakEntry *e, u32 offset, void *dst, u32 len); /* synchronous, arbitrary byte ranges via bounce */
+/* PS1: stream mode (pak.c): while on, a synchronous pak_read() leaves the drive reading instead of pausing it, and the
+   sectors that go on arriving are kept in a small ring for the next request (see the long comment in pak.c).  The
+   loading screen turns it on (loadscreen_begin / each loadscreen_stage) and off (loadscreen_end); memcard access
+   turns it off first.  pak_stream_end() pauses the drive; whoever commands it next waits for the pause.  Main thread only. */
+void pak_stream_begin(void);
+void pak_stream_end(void);
+void pak_stream_lock(int on);       /* 1 = end the stream mode and refuse pak_stream_begin() until 0 (memory card file open: CD interrupts disturb card transfers) */
+#ifdef PS1_PROF
+void pak_log_report(void);          /* print and clear the sync read log since the last report (loadscreen stages) */
+#endif
 
 /* ---- spu_music.c: silence the sequencer without losing its position (memory card access) ---- */
 void music_hold(void);

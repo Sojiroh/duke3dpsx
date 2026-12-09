@@ -11,6 +11,8 @@ static u32 othead[2];
 u8 *prim_cur, *prim_end;
 u32 *prim_tail;
 static int cur;
+static int prim_size = PRIMBUF_SIZE;   /* usable bytes of each primitive buffer (lowered while a scratch area is borrowed) */
+static int scratch_on;
 int video_framecount;
 static volatile int vsyncs;
 int video_dropped_prims;
@@ -35,7 +37,7 @@ static void begin_frame(void)
 	othead[cur] = 0x00ffffff; /* empty list terminator */
 	prim_tail = &othead[cur];
 	prim_cur = primbuf[cur];
-	prim_end = primbuf[cur] + PRIMBUF_SIZE;
+	prim_end = primbuf[cur] + prim_size;
 	video_drawenv = &draw[cur];
 	overlay_tail = NULL;
 }
@@ -64,6 +66,32 @@ void video_init(void)
 void video_wait_gpu(void) { DrawSync(0); }
 
 static u32 *last_head, *last_tail;
+static int last_buf, last_used;   /* buffer and size of the list last submitted by video_flip */
+
+/* PS1: borrow the top `bytes` of primitive buffer 1 as scratch RAM (the CD stream ring while a loading screen is up, which
+   draws a few KB of primitives per frame).  Both buffers get a lower end (prim_alloc then fails safe when a frame outgrows
+   it); NULL when the frame being built already reaches into the area.  The GPU is idle on return and a list that could
+   not be redrawn without the area is forgotten, so nothing ever fetches primitives from it. */
+void *video_scratch_begin(int bytes)
+{
+	int keep = (PRIMBUF_SIZE - bytes) & ~15;
+	if (scratch_on) return primbuf[1] + keep;
+	DrawSync(0);
+	if (prim_cur - primbuf[cur] > keep) return NULL;
+	if (last_head && last_buf == 1 && last_used > keep) last_head = NULL;   /* video_represent() would replay it */
+	prim_size = keep;
+	prim_end = primbuf[cur] + keep;
+	scratch_on = 1;
+	return primbuf[1] + keep;
+}
+
+void video_scratch_end(void)
+{
+	if (!scratch_on) return;
+	scratch_on = 0;
+	prim_size = PRIMBUF_SIZE;
+	prim_end = primbuf[cur] + PRIMBUF_SIZE;
+}
 
 /* Draw the last submitted list (without its tint overlay) into the buffer of draw environment `env`,
    followed by a full-screen tint quad when `on` (abr 1 = additive, 2 = subtractive; r,g,b 0..255).
@@ -184,6 +212,7 @@ void video_flip(void)
 	PutDispEnv(&disp[cur]);
 	DrawOTag(&othead[cur]);
 	last_head = &othead[cur]; last_tail = overlay_tail ? overlay_tail : prim_tail;
+	last_buf = cur; last_used = prim_cur - primbuf[cur];
 	video_framecount++;
 	cur ^= 1;
 	begin_frame();

@@ -236,12 +236,11 @@ enum { BL_SEC, BL_WALL, BL_SPR };
 
 static int bl_name(char *nm, int vol, int lvl)
 {
-    char *p;
     if(vol < 0 || lvl < 0 || vol*11+lvl >= 44) return 0;
+    /* PS1: the full file name ("E2L1.map"); it used to be cut at the '.' and found through pak_find()'s accidental
+       prefix match (see src/ps1/pak.c), which could return another level's map as the baseline */
     strncpy(nm,level_file_names[vol*11+lvl],127);
     nm[127] = 0;
-    p = strrchr(nm,'.');
-    if(p) *p = 0;
     return nm[0] != 0;
 }
 

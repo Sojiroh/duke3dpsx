@@ -414,8 +414,8 @@ long loadboard(char *filename, long *daposx, long *daposy, long *daposz, short *
 {
 	short fil, i, numsprites;
 
-	i = strlen(filename)-4;
-	if (i >= 0 && filename[i] == '.') filename[i] = 0;
+	/* PS1: the full name ("E2L1.map") is looked up as it is; it used to be cut at the '.' and found through
+	   pak_find()'s accidental prefix match, which returned E2L11.MAP for E2L1 depending on the directory order */
 	if ((fil = kopen4load(filename,0)) == -1)
 		{ mapversion = 7L; return(-1); }
 
