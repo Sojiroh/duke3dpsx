@@ -3628,13 +3628,13 @@ void setview(long x1, long y1, long x2, long y2)
 	windowx2 = x2; wx2 = ((x2+1)<<12);
 	windowy2 = y2; wy2 = ((y2+1)<<12);
 
-	/* PS1: the column engine runs at 1/(1<<REND_XSHIFT) of the horizontal resolution (wide
-	   pixels, so yxaspect is scaled up); the GPU back end multiplies x by (1<<REND_XSHIFT) */
-	xdimen = ((x2-x1)+1)>>REND_XSHIFT; halfxdimen = (xdimen>>1);
+	/* PS1: the column engine runs at REND_COLS/320 of the horizontal resolution (wide
+	   pixels, so yxaspect is scaled up); the GPU back end multiplies x by 320/REND_COLS (SCR_X3D) */
+	xdimen = (((x2-x1)+1)*REND_COLS)/320; halfxdimen = (xdimen>>1);
 	xdimenrecip = divscale32(1L,xdimen);
 	ydimen = (y2-y1)+1;
 
-	setaspect(65536L,((long)divscale16(ydim*320L,xdim*200L))<<REND_XSHIFT);
+	setaspect(65536L,scale((long)divscale16(ydim*320L,xdim*200L),320,REND_COLS));
 
 	for(i=0;i<windowx1;i++) { startumost[i] = 1, startdmost[i] = 0; }
 	for(i=windowx1;i<=windowx2;i++)

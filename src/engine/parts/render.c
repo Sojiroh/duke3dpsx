@@ -21,9 +21,9 @@
 /* PS1: the frame buffer is FB_W (256) pixels wide while the engine works in 320 logical columns.  Every x that
    is written into a GPU primitive (or draw area / offset) goes through one of these two macros, so that
    neighbouring quads keep sharing exact endpoints.  SCR_X: logical 320-space pixel; SCR_X3D: 3D column index
-   (the column engine runs at xdimen = width >> REND_XSHIFT = 160 columns, 1.6 physical pixels each). */
+   (the column engine runs at xdimen = width * REND_COLS / 320 columns, 256 / REND_COLS physical pixels each). */
 #define SCR_X(x)   (((x) * FB_W) / SCREEN_W)
-#define SCR_X3D(x) (((x) * 8) / 5)
+#define SCR_X3D(x) (((x) * FB_W) / REND_COLS)
 
 typedef struct { short x, y; int u, v; unsigned char c; } QV;  /* u,v unwrapped texels; c brightness 0..128 */
 
@@ -1432,14 +1432,14 @@ static void dorotatesprite(long sx, long sy, long z, short a, short picnum, sign
 		if ((dastat&8) == 0)
 		{
 			x = xdimenscale;   //= scale(xdimen,yxaspect,320);
-			sx = ((cx1+cx2+2)<<15)+scale(sx-(320<<15),xdimen<<REND_XSHIFT,320);
+			sx = ((cx1+cx2+2)<<15)+scale(sx-(320<<15),scale(xdimen,320,REND_COLS),320);
 			sy = ((cy1+cy2+2)<<15)+mulscale16(sy-(200<<15),x);
 		}
 		else
 		{
 			  //If not clipping to startmosts, & auto-scaling on, as a
 			  //hard-coded bonus, scale to full screen instead
-			x = scale(xdim,yxaspect>>REND_XSHIFT,320);
+			x = scale(xdim,scale(yxaspect,REND_COLS,320),320);
 			sx = (xdim<<15)+32768+scale(sx-(320<<15),xdim,320);
 			sy = (ydim<<15)+32768+mulscale16(sy-(200<<15),x);
 		}
@@ -1450,8 +1450,8 @@ static void dorotatesprite(long sx, long sy, long z, short a, short picnum, sign
 	yv = mulscale14(sinang,z);
 	if (((dastat&2) != 0) || ((dastat&8) == 0)) //Don't aspect unscaled perms
 	{
-		xv2 = mulscale16(xv,(xyaspect<<REND_XSHIFT));
-		yv2 = mulscale16(yv,(xyaspect<<REND_XSHIFT));
+		xv2 = mulscale16(xv,scale(xyaspect,320,REND_COLS));
+		yv2 = mulscale16(yv,scale(xyaspect,320,REND_COLS));
 	}
 	else
 	{

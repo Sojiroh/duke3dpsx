@@ -345,6 +345,9 @@ static int find_slot(int picnum, int piece)
 static void evict_slot(int s)
 {
 	Slot *sl = &slots[s];
+#ifdef PS1_TEXTRACE
+	if (sl->picnum == PS1_TEXTRACE) dbg("TT evict vs %d lastuse %u texframe %u state %d\n", video_vsync_count(), (unsigned)sl->lastuse, (unsigned)texframe, sl->state);
+#endif
 	if (sl->node >= 0) {
 		u32 n = node_texels(sl->node);
 		vram_used -= n;
@@ -665,6 +668,9 @@ static int begin_load(int picnum, int piece, int *stride, int *h, u32 *sector)
 		sl->sh = force_full;
 	}
 	sl->picnum = picnum; sl->piece = piece; sl->state = 1; sl->lock = 0; sl->half = half;
+#ifdef PS1_TEXTRACE
+	if (picnum == PS1_TEXTRACE) dbg("TT begin vs %d preloading %d half %d\n", video_vsync_count(), preloading, half);
+#endif
 	/* PS1: a preloaded wall/floor tile has not been drawn yet: stamped just outside the active window (newer than
 	   read-ahead/prefetch tiles, which have lastuse 0), so the preload does not make the working set look big (half-res
 	   decision). Preloaded sprite-class tiles stay "recent": their shelf pages must not be reclaimed for wall tiles
@@ -689,6 +695,9 @@ static void finish_load_from(int s, int stride, int h, const void *src)
 	LoadImage(&r, (u32 *)src);
 	DrawSync(0);   /* called while the GPU is idle (see tex_frame); the staging buffer is reused right after */
 	sl->state = 2;
+#ifdef PS1_TEXTRACE
+	if (sl->picnum == PS1_TEXTRACE) dbg("TT done vs %d\n", video_vsync_count());
+#endif
 	tex_stat_loads++;
 }
 
@@ -1393,6 +1402,9 @@ int tex_resident(int picnum, int request)
 	for (p = 0; p < np; p++) {
 		int s = find_slot(picnum, p);
 		if (s >= 0 && slots[s].state == 2) continue;
+#ifdef PS1_TEXTRACE
+		if (picnum == PS1_TEXTRACE) { static int tt_last = -1000; int v = video_vsync_count(); if (v - tt_last > 30) dbg("TT miss vs %d slot %d state %d\n", v, s, s >= 0 ? slots[s].state : -1); tt_last = v; }
+#endif
 		ok = 0;
 		if (s < 0 && request) queue_tile_prio(picnum);
 		break;

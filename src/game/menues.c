@@ -2613,8 +2613,8 @@ void drawoverheadmap(long cposx, long cposy, long czoom, short cang)
 
         xvect = sintable[(-cang)&2047] * czoom;
         yvect = sintable[(1536-cang)&2047] * czoom;
-        xvect2 = mulscale16(xvect,(yxaspect>>REND_XSHIFT));
-        yvect2 = mulscale16(yvect,(yxaspect>>REND_XSHIFT));
+        xvect2 = mulscale16(xvect,scale(yxaspect,REND_COLS,320));
+        yvect2 = mulscale16(yvect,scale(yxaspect,REND_COLS,320));
 
                 //Draw red lines
         for(i=0;i<numsectors;i++)
@@ -2688,8 +2688,8 @@ void drawoverheadmap(long cposx, long cposy, long czoom, short cang)
                                                 x2 = dmulscale16(ox,xvect,-oy,yvect);
                                                 y2 = dmulscale16(oy,xvect,ox,yvect);
 
-                                                x3 = mulscale16(x2,(yxaspect>>REND_XSHIFT));
-                                                y3 = mulscale16(y2,(yxaspect>>REND_XSHIFT));
+                                                x3 = mulscale16(x2,scale(yxaspect,REND_COLS,320));
+                                                y3 = mulscale16(y2,scale(yxaspect,REND_COLS,320));
 
                                                 drawline256(x1-x2+(xdim<<11),y1-y3+(ydim<<11),
                                                                                 x1+x2+(xdim<<11),y1+y3+(ydim<<11),col);
@@ -2836,7 +2836,7 @@ void drawoverheadmap(long cposx, long cposy, long czoom, short cang)
                     i = APLAYERTOP;
 
                 j = klabs(ps[p].truefz-ps[p].posz)>>8;
-                j = mulscale(czoom*(sprite[ps[p].i].yrepeat+j),(yxaspect>>REND_XSHIFT),16);
+                j = mulscale(czoom*(sprite[ps[p].i].yrepeat+j),scale(yxaspect,REND_COLS,320),16);
 
                 if(j < 22000) j = 22000;
                 else if(j > (65536<<1)) j = (65536<<1);

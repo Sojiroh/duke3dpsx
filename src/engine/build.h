@@ -162,9 +162,10 @@ long setgamemode(char davidoption, long daxdim, long daydim);
 void nextpage(void);
 void rend_2d_async(int on);   /* PS1: 1 = rotatesprite() never loads synchronously (in-game overlays); 0 = synchronous (menus, screens) */
 long loadboard(char *filename, long *daposx, long *daposy, long *daposz, short *daang, short *dacursectnum);
-/* horizontal resolution of the 3D column engine = screen width >> REND_XSHIFT (see setview) */
-#ifndef REND_XSHIFT
-#define REND_XSHIFT 1
+/* PS1: number of columns of the 3D column engine for a full-width (320) view (see setview); 128 = exactly 2 frame
+   buffer pixels per column, 160 = the original half-resolution layout (1.6 pixels per column) */
+#ifndef REND_COLS
+#define REND_COLS 128
 #endif
 long loadpics(char *filename);
 void loadtile(short tilenume);

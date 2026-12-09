@@ -348,8 +348,10 @@ def level_tile_ranks(board, tiles, N):
         use(sp[4], r)
         for t in sprite_extra_tiles(N, sp[4]):
             use(t, r)
+    # the pistol's idle/fire frames and the reload frames every level starts with (player.c displayweapon; premap.c
+    # cachegoodsprites() preloads the same list)
     for t in [N["BOTTOMSTATUSBAR"], *range(N["STARTALPHANUM"], N["ENDALPHANUM"] + 1),
-              *range(N["FIRSTGUN"], N["FIRSTGUN"] + 3)]:
+              *(N["FIRSTGUN"] + k for k in (0, 1, 2, 4, 5, 6, 8))]:
         base[t] = ALWAYS_RANK
     out = {}
     for t, r in base.items():

@@ -84,8 +84,14 @@ void cachegoodsprites(void)
     for(i=STARTALPHANUM;i<ENDALPHANUM+1;i++)
         tloadtile(i);
 
-    for( i = FIRSTGUN; i < FIRSTGUN+3 ; i++ )
-        tloadtile(i);
+    /* PS1: the pistol's idle/fire frames and its reload frames: every level starts with the reload animation
+       (kickback_pic = 5), which was invisible while its tiles streamed in (mkdata.py level_tile_ranks() puts the
+       same list first in the level's disc group) */
+    {
+        static const char pistol[] = {0,1,2,4,5,6,8};
+        for( i = 0; i < (short)sizeof(pistol); i++ )
+            tloadtile(FIRSTGUN+pistol[i]);
+    }
 }
 
 void precachenecessarysounds(void)
