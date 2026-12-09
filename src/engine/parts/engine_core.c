@@ -146,15 +146,20 @@ void scansector (short sectnum)
 	long i, xs, ys, xp, yp, x1, y1, x2, y2, xp1, yp1, xp2, yp2, templong;
 	short z, zz, startwall, endwall, numscansbefore, scanfirst, bunchfrst;
 	short nextsectnum;
+	/* PS1: the per-frame constants and the running counters live in locals (the globals cannot stay in
+	   registers across the array stores); the arrays themselves are written at the same points as before */
+	long px = globalposx, py = globalposy, cg = cosglobalang, sg = singlobalang;
+	long cvg = cosviewingrangeglobalang, svg = sinviewingrangeglobalang;
+	long nsc = numscans, nbn = numbunches, sbc, prevp2, bx1, bx2, by1, by2;
 
 	if (sectnum < 0) return;
 
 	if (automapping) show2dsector[sectnum>>3] |= pow2char[sectnum&7];
 
-	sectorborder[0] = sectnum, sectorbordercnt = 1;
+	sectorborder[0] = sectnum, sbc = 1;
 	do
 	{
-		sectnum = sectorborder[--sectorbordercnt];
+		sectnum = sectorborder[--sbc];
 
 		for(z=headspritesect[sectnum];z>=0;z=nextspritesect[z])
 		{
@@ -163,8 +168,8 @@ void scansector (short sectnum)
 				  (spr->xrepeat > 0) && (spr->yrepeat > 0) &&
 				  (spritesortcnt < MAXSPRITESONSCREEN))
 			{
-				xs = spr->x-globalposx; ys = spr->y-globalposy;
-				if ((spr->cstat&48) || (xs*cosglobalang+ys*singlobalang > 0))
+				xs = spr->x-px; ys = spr->y-py;
+				if ((spr->cstat&48) || (xs*cg+ys*sg > 0))
 				{
 					copybufbyte(spr,&tsprite[spritesortcnt],sizeof(spritetype));
 					tsprite[spritesortcnt++].owner = z;
@@ -172,45 +177,50 @@ void scansector (short sectnum)
 			}
 		}
 
-		gotsector[sectnum>>3] |= pow2char[sectnum&7];
+		gotsector[sectnum>>3] |= (char)(1<<(sectnum&7));
 
-		bunchfrst = numbunches;
-		numscansbefore = numscans;
+		bunchfrst = nbn;
+		numscansbefore = nsc;
 
 		startwall = sector[sectnum].wallptr;
 		endwall = startwall + sector[sectnum].wallnum;
-		scanfirst = numscans;
+		scanfirst = nsc;
+		prevp2 = -1;
 		for(z=startwall,wal=&wall[z];z<endwall;z++,wal++)
 		{
+			long p2z = wal->point2;
+			int haveprev = (prevp2 == z) && (z != startwall);   /* wall z-1 of this loop ends where this one starts: xp1/yp1 = previous xp2/yp2 */
 			nextsectnum = wal->nextsector;
 
-			wal2 = &wall[wal->point2];
-			x1 = wal->x-globalposx; y1 = wal->y-globalposy;
-			x2 = wal2->x-globalposx; y2 = wal2->y-globalposy;
+			wal2 = &wall[p2z];
+			prevp2 = p2z;
+			x2 = wal2->x-px; y2 = wal2->y-py;
+			if (!haveprev) { x1 = wal->x-px; y1 = wal->y-py; }
 
 			if ((nextsectnum >= 0) && ((wal->cstat&32) == 0))
-				if ((gotsector[nextsectnum>>3]&pow2char[nextsectnum&7]) == 0)
+				if ((gotsector[nextsectnum>>3]&(1<<(nextsectnum&7))) == 0)
 				{
+					if (haveprev) { x1 = wal->x-px; y1 = wal->y-py; }
 					templong = x1*y2-x2*y1;
 					if (((unsigned)templong+262144) < 524288)
 						if (mulscale5(templong,templong) <= (x2-x1)*(x2-x1)+(y2-y1)*(y2-y1))
-						if (sectorbordercnt < 255) sectorborder[sectorbordercnt++] = nextsectnum;
+						if (sbc < 255) sectorborder[sbc++] = nextsectnum;
 				}
 
-			if ((z == startwall) || (wall[z-1].point2 != z))
+			if (!haveprev)
 			{
-				xp1 = dmulscale6(y1,cosglobalang,-x1,singlobalang);
-				yp1 = dmulscale6(x1,cosviewingrangeglobalang,y1,sinviewingrangeglobalang);
+				xp1 = dmulscale6(y1,cg,-x1,sg);
+				yp1 = dmulscale6(x1,cvg,y1,svg);
 			}
 			else
 			{
 				xp1 = xp2;
 				yp1 = yp2;
 			}
-			xp2 = dmulscale6(y2,cosglobalang,-x2,singlobalang);
-			yp2 = dmulscale6(x2,cosviewingrangeglobalang,y2,sinviewingrangeglobalang);
+			xp2 = dmulscale6(y2,cg,-x2,sg);
+			yp2 = dmulscale6(x2,cvg,y2,svg);
 			if ((yp1 < 256) && (yp2 < 256)) goto skipitaddwall;
-			if (numscans >= MAXWALLSB-2) goto skipitaddwall;
+			if (nsc >= MAXWALLSB-2) goto skipitaddwall;
 
 				//If wall's NOT facing you
 			if (dmulscale32(xp1,yp2,-xp2,yp1) >= 0) goto skipitaddwall;
@@ -218,61 +228,67 @@ void scansector (short sectnum)
 			if (xp1 >= -yp1)
 			{
 				if ((xp1 > yp1) || (yp1 == 0)) goto skipitaddwall;
-				xb1[numscans] = halfxdimen + scale_approx(xp1,halfxdimen,yp1);
-				if (xp1 >= 0) xb1[numscans]++;   //Fix for SIGNED divide
-				if (xb1[numscans] >= xdimen) xb1[numscans] = xdimen-1;
-				yb1[numscans] = yp1;
+				bx1 = halfxdimen + scale_approx(xp1,halfxdimen,yp1);
+				if (xp1 >= 0) bx1++;   //Fix for SIGNED divide
+				if (bx1 >= xdimen) bx1 = xdimen-1;
+				xb1[nsc] = bx1;
+				by1 = yp1; yb1[nsc] = by1;
 			}
 			else
 			{
 				if (xp2 < -yp2) goto skipitaddwall;
-				xb1[numscans] = 0;
+				bx1 = 0; xb1[nsc] = 0;
 				templong = yp1-yp2+xp1-xp2;
 				if (templong == 0) goto skipitaddwall;
-				yb1[numscans] = yp1 + scale(yp2-yp1,xp1+yp1,templong);
+				by1 = yp1 + scale(yp2-yp1,xp1+yp1,templong); yb1[nsc] = by1;
 			}
-			if (yb1[numscans] < 256) goto skipitaddwall;
+			if (by1 < 256) goto skipitaddwall;
 
 			if (xp2 <= yp2)
 			{
 				if ((xp2 < -yp2) || (yp2 == 0)) goto skipitaddwall;
-				xb2[numscans] = halfxdimen + scale_approx(xp2,halfxdimen,yp2) - 1;
-				if (xp2 >= 0) xb2[numscans]++;   //Fix for SIGNED divide
-				if (xb2[numscans] >= xdimen) xb2[numscans] = xdimen-1;
-				yb2[numscans] = yp2;
+				bx2 = halfxdimen + scale_approx(xp2,halfxdimen,yp2) - 1;
+				if (xp2 >= 0) bx2++;   //Fix for SIGNED divide
+				if (bx2 >= xdimen) bx2 = xdimen-1;
+				xb2[nsc] = bx2;
+				by2 = yp2; yb2[nsc] = by2;
 			}
 			else
 			{
 				if (xp1 > yp1) goto skipitaddwall;
-				xb2[numscans] = xdimen-1;
+				bx2 = xdimen-1; xb2[nsc] = bx2;
 				templong = xp2-xp1+yp1-yp2;
 				if (templong == 0) goto skipitaddwall;
-				yb2[numscans] = yp1 + scale(yp2-yp1,yp1-xp1,templong);
+				by2 = yp1 + scale(yp2-yp1,yp1-xp1,templong); yb2[nsc] = by2;
 			}
-			if ((yb2[numscans] < 256) || (xb1[numscans] > xb2[numscans])) goto skipitaddwall;
+			if ((by2 < 256) || (bx1 > bx2)) goto skipitaddwall;
 
 				//Made it all the way!
-			thesector[numscans] = sectnum; thewall[numscans] = z;
-			rx1[numscans] = xp1; ry1[numscans] = yp1;
-			rx2[numscans] = xp2; ry2[numscans] = yp2;
-			p2[numscans] = numscans+1;
-			numscans++;
+			thesector[nsc] = sectnum; thewall[nsc] = z;
+			rx1[nsc] = xp1; ry1[nsc] = yp1;
+			rx2[nsc] = xp2; ry2[nsc] = yp2;
+			p2[nsc] = nsc+1;
+			nsc++;
 skipitaddwall:
 
-			if ((wall[z].point2 < z) && (scanfirst < numscans))
-				p2[numscans-1] = scanfirst, scanfirst = numscans;
+			if ((p2z < z) && (scanfirst < nsc))
+				p2[nsc-1] = scanfirst, scanfirst = nsc;
 		}
 
-		for(z=numscansbefore;z<numscans;z++)
-			if ((wall[thewall[z]].point2 != thewall[p2[z]]) || (xb2[z] >= xb1[p2[z]]))
-				bunchfirst[numbunches++] = p2[z], p2[z] = -1;
+		for(z=numscansbefore;z<nsc;z++)
+		{
+			zz = p2[z];
+			if ((wall[thewall[z]].point2 != thewall[zz]) || (xb2[z] >= xb1[zz]))
+				bunchfirst[nbn++] = zz, p2[z] = -1;
+		}
 
-		for(z=bunchfrst;z<numbunches;z++)
+		for(z=bunchfrst;z<nbn;z++)
 		{
 			for(zz=bunchfirst[z];p2[zz]>=0;zz=p2[zz]);
 			bunchlast[z] = zz;
 		}
-	} while (sectorbordercnt > 0);
+	} while (sbc > 0);
+	numscans = nsc; numbunches = nbn; sectorbordercnt = 0;
 	PROF_END(prof_scan, prof_t0);
 }
 
@@ -336,6 +352,74 @@ long bunchfront (long b1, long b2)
 	}
 	for(i=b1f;xb2[i]<x1b2;i=p2[i]);
 	return(wallfront(i,b2f));
+}
+
+/* PS1: drawalls() per-column clip updates as pointer walks (numhits stays in a register) */
+static __attribute__((noinline)) void dw_raise_umost(const short *src, long x1, long x2)
+{
+	short *u = &umost[x1], *d = &dmost[x1];
+	const short *p = &src[x1], *e = &src[x2];
+	long nh = numhits;
+	for (; p <= e; p++, u++, d++)
+	{
+		long v = *p, uu = *u;
+		if (v > uu) { long dd = *d; if (uu <= dd) { *u = (short)v; if (v > dd) nh--; } }
+	}
+	numhits = (short)nh;
+}
+static __attribute__((noinline)) void dw_lower_dmost(const short *src, long x1, long x2)
+{
+	short *u = &umost[x1], *d = &dmost[x1];
+	const short *p = &src[x1], *e = &src[x2];
+	long nh = numhits;
+	for (; p <= e; p++, u++, d++)
+	{
+		long v = *p, dd = *d;
+		if (v < dd) { long uu = *u; if (uu <= dd) { *d = (short)v; if (uu > v) nh--; } }
+	}
+	numhits = (short)nh;
+}
+static __attribute__((noinline)) void dw_raise_umost2(long x1, long x2)   /* umost = max(umost, uplc, dwall) */
+{
+	short *u = &umost[x1], *d = &dmost[x1];
+	const short *p = &uplc[x1], *q = &dwall[x1], *e = &uplc[x2];
+	long nh = numhits;
+	for (; p <= e; p++, q++, u++, d++)
+	{
+		long uu = *u, dd = *d;
+		if (uu <= dd)
+		{
+			long v = *p, v2 = *q;
+			if (v2 > v) v = v2;
+			if (v > uu) { *u = (short)v; if (v > dd) nh--; }
+		}
+	}
+	numhits = (short)nh;
+}
+static __attribute__((noinline)) void dw_lower_dmost2(long x1, long x2)   /* dmost = min(dmost, dplc, uwall) */
+{
+	short *u = &umost[x1], *d = &dmost[x1];
+	const short *p = &dplc[x1], *q = &uwall[x1], *e = &dplc[x2];
+	long nh = numhits;
+	for (; p <= e; p++, q++, u++, d++)
+	{
+		long uu = *u, dd = *d;
+		if (uu <= dd)
+		{
+			long v = *p, v2 = *q;
+			if (v2 < v) v = v2;
+			if (v < dd) { *d = (short)v; if (uu > v) nh--; }
+		}
+	}
+	numhits = (short)nh;
+}
+static __attribute__((noinline)) void dw_close(long x1, long x2)
+{
+	short *u = &umost[x1], *d = &dmost[x1], *e = &umost[x2];
+	long nh = numhits;
+	for (; u <= e; u++, d++)
+		if (*u <= *d) { *u = 1; *d = 0; nh--; }
+	numhits = (short)nh;
 }
 
 void drawalls (long bunch)
@@ -419,11 +503,21 @@ void drawalls (long bunch)
 
 		if (nextsectnum >= 0)
 		{
-			getzsofslope((short)sectnum,wal->x,wal->y,&cz[0],&fz[0]);
-			getzsofslope((short)sectnum,wall[wal->point2].x,wall[wal->point2].y,&cz[1],&fz[1]);
-			getzsofslope((short)nextsectnum,wal->x,wal->y,&cz[2],&fz[2]);
-			getzsofslope((short)nextsectnum,wall[wal->point2].x,wall[wal->point2].y,&cz[3],&fz[3]);
-			getzsofslope((short)nextsectnum,globalposx,globalposy,&cz[4],&fz[4]);
+			if (((sec->ceilingstat|sec->floorstat)&2) == 0)   /* PS1: flat sector: getzsofslope() would only copy the heights */
+			{ cz[0] = cz[1] = sec->ceilingz; fz[0] = fz[1] = sec->floorz; }
+			else
+			{
+				getzsofslope((short)sectnum,wal->x,wal->y,&cz[0],&fz[0]);
+				getzsofslope((short)sectnum,wall[wal->point2].x,wall[wal->point2].y,&cz[1],&fz[1]);
+			}
+			if (((nextsec->ceilingstat|nextsec->floorstat)&2) == 0)
+			{ cz[2] = cz[3] = cz[4] = nextsec->ceilingz; fz[2] = fz[3] = fz[4] = nextsec->floorz; }
+			else
+			{
+				getzsofslope((short)nextsectnum,wal->x,wal->y,&cz[2],&fz[2]);
+				getzsofslope((short)nextsectnum,wall[wal->point2].x,wall[wal->point2].y,&cz[3],&fz[3]);
+				getzsofslope((short)nextsectnum,globalposx,globalposy,&cz[4],&fz[4]);
+			}
 
 			if ((wal->cstat&48) == 16) maskwall[maskwallcnt++] = z;
 
@@ -432,19 +526,13 @@ void drawalls (long bunch)
 				if ((cz[2] <= cz[0]) && (cz[3] <= cz[1]))
 				{
 					if (globparaceilclip)
-						for(x=x1;x<=x2;x++)
-							if (uplc[x] > umost[x])
-								if (umost[x] <= dmost[x])
-								{
-									umost[x] = uplc[x];
-									if (umost[x] > dmost[x]) numhits--;
-								}
+						dw_raise_umost(uplc,x1,x2);
 				}
 				else
 				{
 					wallmost(dwall,z,nextsectnum,(char)0);
 					if ((cz[2] > fz[0]) || (cz[3] > fz[1]))
-						for(i=x1;i<=x2;i++) if (dwall[i] > dplc[i]) dwall[i] = dplc[i];
+						{ short *dp = &dwall[x1], *lp = &dplc[x1], *de = &dwall[x2]; for(; dp<=de; dp++, lp++) if (*dp > *lp) *dp = *lp; }
 
 					if ((searchit == 2) && (searchx >= x1) && (searchx <= x2))
 						if (searchy <= dwall[searchx]) //wall
@@ -478,28 +566,9 @@ void drawalls (long bunch)
 					wallscan(x1,x2,uplc,dwall,swall,lwall);
 
 					if ((cz[2] >= cz[0]) && (cz[3] >= cz[1]))
-					{
-						for(x=x1;x<=x2;x++)
-							if (dwall[x] > umost[x])
-								if (umost[x] <= dmost[x])
-								{
-									umost[x] = dwall[x];
-									if (umost[x] > dmost[x]) numhits--;
-								}
-					}
+						dw_raise_umost(dwall,x1,x2);
 					else
-					{
-						for(x=x1;x<=x2;x++)
-							if (umost[x] <= dmost[x])
-							{
-								i = max(uplc[x],dwall[x]);
-								if (i > umost[x])
-								{
-									umost[x] = i;
-									if (umost[x] > dmost[x]) numhits--;
-								}
-							}
-					}
+						dw_raise_umost2(x1,x2);
 				}
 				if ((cz[2] < cz[0]) || (cz[3] < cz[1]) || (globalposz < cz[4]))
 				{
@@ -520,19 +589,13 @@ void drawalls (long bunch)
 				if ((fz[2] >= fz[0]) && (fz[3] >= fz[1]))
 				{
 					if (globparaflorclip)
-						for(x=x1;x<=x2;x++)
-							if (dplc[x] < dmost[x])
-								if (umost[x] <= dmost[x])
-								{
-									dmost[x] = dplc[x];
-									if (umost[x] > dmost[x]) numhits--;
-								}
+						dw_lower_dmost(dplc,x1,x2);
 				}
 				else
 				{
 					wallmost(uwall,z,nextsectnum,(char)1);
 					if ((fz[2] < cz[0]) || (fz[3] < cz[1]))
-						for(i=x1;i<=x2;i++) if (uwall[i] < uplc[i]) uwall[i] = uplc[i];
+						{ short *up = &uwall[x1], *lp = &uplc[x1], *ue = &uwall[x2]; for(; up<=ue; up++, lp++) if (*up < *lp) *up = *lp; }
 
 					if ((searchit == 2) && (searchx >= x1) && (searchx <= x2))
 						if (searchy >= uwall[searchx]) //wall
@@ -583,28 +646,9 @@ void drawalls (long bunch)
 					wallscan(x1,x2,uwall,dplc,swall,lwall);
 
 					if ((fz[2] <= fz[0]) && (fz[3] <= fz[1]))
-					{
-						for(x=x1;x<=x2;x++)
-							if (uwall[x] < dmost[x])
-								if (umost[x] <= dmost[x])
-								{
-									dmost[x] = uwall[x];
-									if (umost[x] > dmost[x]) numhits--;
-								}
-					}
+						dw_lower_dmost(uwall,x1,x2);
 					else
-					{
-						for(x=x1;x<=x2;x++)
-							if (umost[x] <= dmost[x])
-							{
-								i = min(dplc[x],uwall[x]);
-								if (i < dmost[x])
-								{
-									dmost[x] = i;
-									if (umost[x] > dmost[x]) numhits--;
-								}
-							}
-					}
+						dw_lower_dmost2(x1,x2);
 				}
 				if ((fz[2] > fz[0]) || (fz[3] > fz[1]) || (globalposz > fz[4]))
 				{
@@ -677,9 +721,7 @@ void drawalls (long bunch)
 			if (gotswall == 0) { gotswall = 1; prepwall(z,wal); }
 			wallscan(x1,x2,uplc,dplc,swall,lwall);
 
-			for(x=x1;x<=x2;x++)
-				if (umost[x] <= dmost[x])
-					{ umost[x] = 1; dmost[x] = 0; numhits--; }
+			dw_close(x1,x2);
 			smostwall[smostwallcnt] = z;
 			smostwalltype[smostwallcnt] = 0;
 			if (smostwallcnt < MAXWALLSB-1) smostwallcnt++;   /* PS1: MAXWALLSB halved; keep the last slot as overflow sink */
@@ -697,11 +739,12 @@ void prepwall(long z, walltype *wal)
 {
 	PROF_BEGIN(prof_t0);
 	long i, l, ol, splc, sinc, x, topinc, top, botinc, bot, hplc, walxrepeat;
+	long x1e = xb1[z], x2e = xb2[z];
 
 	walxrepeat = (wal->xrepeat<<3);
 
 		//lwall calculation
-	i = xb1[z]-halfxdimen;
+	i = x1e-halfxdimen;
 	topinc = -(ry1[z]>>2);
 	botinc = ((ry2[z]-ry1[z])>>8);
 	top = mulscale5(rx1[z],xdimen)+mulscale2(topinc,i);
@@ -710,7 +753,7 @@ void prepwall(long z, walltype *wal)
 	splc = mulscale19(ry1[z],xdimscale);
 	sinc = mulscale16(ry2[z]-ry1[z],xdimscale);
 
-	x = xb1[z];
+	x = x1e;
 	if (bot != 0)
 	{
 		l = divscale_approx(top,bot,12);
@@ -718,7 +761,7 @@ void prepwall(long z, walltype *wal)
 		l *= walxrepeat;
 		lwall[x] = (l>>18);
 	}
-	while (x+4 <= xb2[z])
+	while (x+4 <= x2e)
 	{
 		top += topinc; bot += botinc;
 		if (bot != 0)
@@ -737,7 +780,7 @@ void prepwall(long z, walltype *wal)
 		swall[x+3] = ((swall[x+4]+swall[x+2])>>1);
 		x += 4;
 	}
-	if (x+2 <= xb2[z])
+	if (x+2 <= x2e)
 	{
 		top += (topinc>>1); bot += (botinc>>1);
 		if (bot != 0)
@@ -751,7 +794,7 @@ void prepwall(long z, walltype *wal)
 		swall[x+1] = ((swall[x]+swall[x+2])>>1);
 		x += 2;
 	}
-	if (x+1 <= xb2[z])
+	if (x+1 <= x2e)
 	{
 		bot += (botinc>>2);
 		if (bot != 0)
@@ -762,12 +805,12 @@ void prepwall(long z, walltype *wal)
 		}
 	}
 
-	if (lwall[xb1[z]] < 0) lwall[xb1[z]] = 0;
-	if ((lwall[xb2[z]] >= walxrepeat) && (walxrepeat)) lwall[xb2[z]] = walxrepeat-1;
+	if (lwall[x1e] < 0) lwall[x1e] = 0;
+	if ((lwall[x2e] >= walxrepeat) && (walxrepeat)) lwall[x2e] = walxrepeat-1;
 	if (wal->cstat&8)
 	{
 		walxrepeat--;
-		for(x=xb1[z];x<=xb2[z];x++) lwall[x] = walxrepeat-lwall[x];
+		for(x=x1e;x<=x2e;x++) lwall[x] = walxrepeat-lwall[x];
 	}
 	PROF_END(prof_prep, prof_t0);
 }
@@ -3694,6 +3737,26 @@ long sectorofwall(short theline)
 	return(i);
 }
 
+/* PS1: scale() with a small memo for the 64-bit cases (the wall ends of consecutive walls and the camera position
+   repeat the same (heinum, j, i) triples many times per frame).  The key is the complete argument tuple, so the
+   result is exactly scale(a,b,c); the zero entries never hit (c == 0 never occurs). */
+static struct { long a, b, c, r; } slopememo[16];
+static long slopescale(long a, long b, long c)
+{
+	long long p = (long long)a*b;
+	long lo = (long)p, hi = (long)(p >> 32);
+	if (PS1_FITS32(lo, hi)) return lo / c;
+	{
+		long h = (b ^ (b >> 6) ^ c ^ (c >> 4) ^ a) & 15;
+		if (slopememo[h].b != b || slopememo[h].c != c || slopememo[h].a != a)
+		{
+			slopememo[h].a = a; slopememo[h].b = b; slopememo[h].c = c;
+			slopememo[h].r = div64_32(p, c);
+		}
+		return slopememo[h].r;
+	}
+}
+
 long getceilzofslope(short sectnum, long dax, long day)
 {
 	long dx, dy, i, j;
@@ -3704,7 +3767,7 @@ long getceilzofslope(short sectnum, long dax, long day)
 	dx = wall[wal->point2].x-wal->x; dy = wall[wal->point2].y-wal->y;
 	i = (nsqrtasm(dx*dx+dy*dy)<<5); if (i == 0) return(sector[sectnum].ceilingz);
 	j = dmulscale3(dx,day-wal->y,-dy,dax-wal->x);
-	return(sector[sectnum].ceilingz+scale(sector[sectnum].ceilingheinum,j,i));
+	return(sector[sectnum].ceilingz+slopescale(sector[sectnum].ceilingheinum,j,i));
 }
 
 long getflorzofslope(short sectnum, long dax, long day)
@@ -3717,7 +3780,7 @@ long getflorzofslope(short sectnum, long dax, long day)
 	dx = wall[wal->point2].x-wal->x; dy = wall[wal->point2].y-wal->y;
 	i = (nsqrtasm(dx*dx+dy*dy)<<5); if (i == 0) return(sector[sectnum].floorz);
 	j = dmulscale3(dx,day-wal->y,-dy,dax-wal->x);
-	return(sector[sectnum].floorz+scale(sector[sectnum].floorheinum,j,i));
+	return(sector[sectnum].floorz+slopescale(sector[sectnum].floorheinum,j,i));
 }
 
 void getzsofslope(short sectnum, long dax, long day, long *ceilz, long *florz)
@@ -3734,8 +3797,8 @@ void getzsofslope(short sectnum, long dax, long day, long *ceilz, long *florz)
 		dx = wal2->x-wal->x; dy = wal2->y-wal->y;
 		i = (nsqrtasm(dx*dx+dy*dy)<<5); if (i == 0) return;
 		j = dmulscale3(dx,day-wal->y,-dy,dax-wal->x);
-		if (sec->ceilingstat&2) *ceilz = (*ceilz)+scale(sec->ceilingheinum,j,i);
-		if (sec->floorstat&2) *florz = (*florz)+scale(sec->floorheinum,j,i);
+		if (sec->ceilingstat&2) *ceilz = (*ceilz)+slopescale(sec->ceilingheinum,j,i);
+		if (sec->floorstat&2) *florz = (*florz)+slopescale(sec->floorheinum,j,i);
 	}
 }
 
@@ -3773,18 +3836,33 @@ void alignflorslope(short dasect, long x, long y, long z)
 											  else sector[dasect].floorstat |= 2;
 }
 
+/* PS1: s1..s4 of owallmost/wallmost depend only on (yb1, yb2, globaluclip, globaldclip): the consecutive calls for one
+   wall (ceiling+floor, this sector + next sector) repeat them.  A one-entry memo keyed by all four inputs; the
+   zero-initialised entry is the correct result for the all-zero key. */
+static struct { long y1, y2, u, d, s1, s2, s3, s4; } clipmemo;
+static inline void wallclips(long y1, long y2)
+{
+	if (y1 != clipmemo.y1 || y2 != clipmemo.y2 || globaluclip != clipmemo.u || globaldclip != clipmemo.d)
+	{
+		clipmemo.y1 = y1; clipmemo.y2 = y2; clipmemo.u = globaluclip; clipmemo.d = globaldclip;
+		clipmemo.s1 = mulscale20(globaluclip,y1); clipmemo.s2 = mulscale20(globaluclip,y2);
+		clipmemo.s3 = mulscale20(globaldclip,y1); clipmemo.s4 = mulscale20(globaldclip,y2);
+	}
+}
+
 long owallmost(short *mostbuf, long w, long z)
 {
-	long bad, x, intx, inty, xcross, y, yy, yinc;
-	long s1, s2, s3, s4, ix1, ix2, iy1, iy2, t, x1, x2;
+	long bad, inty, xcross, y, yinc;
+	long s1, s2, s3, s4, ix1, ix2, iy1, iy2, t, x1, x2, y1, y2;
 
+	x1 = xb1[w]; x2 = xb2[w]; y1 = yb1[w]; y2 = yb2[w];
 	z <<= 7;
-	s1 = mulscale20(globaluclip,yb1[w]); s2 = mulscale20(globaluclip,yb2[w]);
-	s3 = mulscale20(globaldclip,yb1[w]); s4 = mulscale20(globaldclip,yb2[w]);
+	wallclips(y1,y2);
+	s1 = clipmemo.s1; s2 = clipmemo.s2; s3 = clipmemo.s3; s4 = clipmemo.s4;
 	bad = (z<s1)+((z<s2)<<1)+((z>s3)<<2)+((z>s4)<<3);
 
-	ix1 = xb1[w]; iy1 = yb1[w];
-	ix2 = xb2[w]; iy2 = yb2[w];
+	ix1 = x1; iy1 = y1;
+	ix2 = x2; iy2 = y2;
 
 	if ((bad&3) == 3)
 	{
@@ -3801,36 +3879,36 @@ long owallmost(short *mostbuf, long w, long z)
 	if (bad&3)
 	{
 		t = divscale_approx(z-s1,s2-s1,30);
-		inty = yb1[w] + mulscale30(yb2[w]-yb1[w],t);
-		xcross = xb1[w] + scale_approx(mulscale30(yb2[w],t),xb2[w]-xb1[w],inty);
+		inty = y1 + mulscale30(y2-y1,t);
+		xcross = x1 + scale_approx(mulscale30(y2,t),x2-x1,inty);
 
 		if ((bad&3) == 2)
 		{
-			if (xb1[w] <= xcross) { iy2 = inty; ix2 = xcross; }
-			clearbufbyte(&mostbuf[xcross+1],(xb2[w]-xcross)*sizeof(mostbuf[0]),0L);
+			if (x1 <= xcross) { iy2 = inty; ix2 = xcross; }
+			clearbufbyte(&mostbuf[xcross+1],(x2-xcross)*sizeof(mostbuf[0]),0L);
 		}
 		else
 		{
-			if (xcross <= xb2[w]) { iy1 = inty; ix1 = xcross; }
-			clearbufbyte(&mostbuf[xb1[w]],(xcross-xb1[w]+1)*sizeof(mostbuf[0]),0L);
+			if (xcross <= x2) { iy1 = inty; ix1 = xcross; }
+			clearbufbyte(&mostbuf[x1],(xcross-x1+1)*sizeof(mostbuf[0]),0L);
 		}
 	}
 
 	if (bad&12)
 	{
 		t = divscale_approx(z-s3,s4-s3,30);
-		inty = yb1[w] + mulscale30(yb2[w]-yb1[w],t);
-		xcross = xb1[w] + scale_approx(mulscale30(yb2[w],t),xb2[w]-xb1[w],inty);
+		inty = y1 + mulscale30(y2-y1,t);
+		xcross = x1 + scale_approx(mulscale30(y2,t),x2-x1,inty);
 
 		if ((bad&12) == 8)
 		{
-			if (xb1[w] <= xcross) { iy2 = inty; ix2 = xcross; }
-			clearbufbyte(&mostbuf[xcross+1],(xb2[w]-xcross)*sizeof(mostbuf[0]),ydimen+(ydimen<<16));
+			if (x1 <= xcross) { iy2 = inty; ix2 = xcross; }
+			clearbufbyte(&mostbuf[xcross+1],(x2-xcross)*sizeof(mostbuf[0]),ydimen+(ydimen<<16));
 		}
 		else
 		{
-			if (xcross <= xb2[w]) { iy1 = inty; ix1 = xcross; }
-			clearbufbyte(&mostbuf[xb1[w]],(xcross-xb1[w]+1)*sizeof(mostbuf[0]),ydimen+(ydimen<<16));
+			if (xcross <= x2) { iy1 = inty; ix1 = xcross; }
+			clearbufbyte(&mostbuf[x1],(xcross-x1+1)*sizeof(mostbuf[0]),ydimen+(ydimen<<16));
 		}
 	}
 
@@ -3851,6 +3929,8 @@ long wallmost(short *mostbuf, long w, long sectnum, char dastat)
 	long bad, i, j, t, x, y, z, intx, inty, intz, xcross, yinc, fw;
 	long x1, y1, z1, x2, y2, z2, xv, yv, dx, dy, dasqr, oz1, oz2;
 	long s1, s2, s3, s4, ix1, ix2, iy1, iy2;
+	long xb1w, xb2w, yb1w, yb2w, zbase, dxt, dyt, xoff, yoff;
+	static long wm_dx, wm_dy, wm_dasqr = 0x7fffffff;   /* memo of krecipasm(nsqrtasm(dx*dx+dy*dy)), key (0,0) -> krecipasm(0) */
 	char datempbuf[256];
 
 	if (dastat == 0)
@@ -3872,54 +3952,50 @@ long wallmost(short *mostbuf, long w, long sectnum, char dastat)
 
 	fw = sector[sectnum].wallptr; i = wall[fw].point2;
 	dx = wall[i].x-wall[fw].x; dy = wall[i].y-wall[fw].y;
-	dasqr = krecipasm(nsqrtasm(dx*dx+dy*dy));
+	if (dx != wm_dx || dy != wm_dy) { wm_dx = dx; wm_dy = dy; wm_dasqr = krecipasm(nsqrtasm(dx*dx+dy*dy)); }
+	dasqr = wm_dasqr;
 
-	if (xb1[w] == 0)
+	xb1w = xb1[w]; xb2w = xb2[w]; yb1w = yb1[w]; yb2w = yb2[w];
+	if (dastat == 0)
+	{
+		t = mulscale15(sector[sectnum].ceilingheinum,dasqr);
+		zbase = sector[sectnum].ceilingz;
+	}
+	else
+	{
+		t = mulscale15(sector[sectnum].floorheinum,dasqr);
+		zbase = sector[sectnum].floorz;
+	}
+	dxt = dx*t; dyt = -dy*t;
+	yoff = (y1-wall[fw].y)<<8; xoff = (x1-wall[fw].x)<<8;
+	zbase = (zbase-globalposz)<<7;
+
+	if (xb1w == 0)
 		{ xv = cosglobalang+sinviewingrangeglobalang; yv = singlobalang-cosviewingrangeglobalang; }
 	else
 		{ xv = x1-globalposx; yv = y1-globalposy; }
 	i = xv*(y1-globalposy)-yv*(x1-globalposx); j = yv*x2-xv*y2;
 	if (klabs(j) > klabs(i>>3)) i = divscale28(i,j);
-	if (dastat == 0)
-	{
-		t = mulscale15(sector[sectnum].ceilingheinum,dasqr);
-		z1 = sector[sectnum].ceilingz;
-	}
-	else
-	{
-		t = mulscale15(sector[sectnum].floorheinum,dasqr);
-		z1 = sector[sectnum].floorz;
-	}
-	z1 = dmulscale24(dx*t,mulscale20(y2,i)+((y1-wall[fw].y)<<8),
-						 -dy*t,mulscale20(x2,i)+((x1-wall[fw].x)<<8))+((z1-globalposz)<<7);
+	z1 = dmulscale24(dxt,mulscale20(y2,i)+yoff,
+						 dyt,mulscale20(x2,i)+xoff)+zbase;
 
 
-	if (xb2[w] == xdimen-1)
+	if (xb2w == xdimen-1)
 		{ xv = cosglobalang-sinviewingrangeglobalang; yv = singlobalang+cosviewingrangeglobalang; }
 	else
 		{ xv = (x2+x1)-globalposx; yv = (y2+y1)-globalposy; }
 	i = xv*(y1-globalposy)-yv*(x1-globalposx); j = yv*x2-xv*y2;
 	if (klabs(j) > klabs(i>>3)) i = divscale28(i,j);
-	if (dastat == 0)
-	{
-		t = mulscale15(sector[sectnum].ceilingheinum,dasqr);
-		z2 = sector[sectnum].ceilingz;
-	}
-	else
-	{
-		t = mulscale15(sector[sectnum].floorheinum,dasqr);
-		z2 = sector[sectnum].floorz;
-	}
-	z2 = dmulscale24(dx*t,mulscale20(y2,i)+((y1-wall[fw].y)<<8),
-						 -dy*t,mulscale20(x2,i)+((x1-wall[fw].x)<<8))+((z2-globalposz)<<7);
+	z2 = dmulscale24(dxt,mulscale20(y2,i)+yoff,
+						 dyt,mulscale20(x2,i)+xoff)+zbase;
 
 
-	s1 = mulscale20(globaluclip,yb1[w]); s2 = mulscale20(globaluclip,yb2[w]);
-	s3 = mulscale20(globaldclip,yb1[w]); s4 = mulscale20(globaldclip,yb2[w]);
+	wallclips(yb1w,yb2w);
+	s1 = clipmemo.s1; s2 = clipmemo.s2; s3 = clipmemo.s3; s4 = clipmemo.s4;
 	bad = (z1<s1)+((z2<s2)<<1)+((z1>s3)<<2)+((z2>s4)<<3);
 
-	ix1 = xb1[w]; ix2 = xb2[w];
-	iy1 = yb1[w]; iy2 = yb2[w];
+	ix1 = xb1w; ix2 = xb2w;
+	iy1 = yb1w; iy2 = yb2w;
 	oz1 = z1; oz2 = z2;
 
 	if ((bad&3) == 3)
@@ -3938,9 +4014,9 @@ long wallmost(short *mostbuf, long w, long sectnum, char dastat)
 	{
 			//inty = intz / (globaluclip>>16)
 		t = divscale_approx(oz1-s1,s2-s1+oz1-oz2,30);
-		inty = yb1[w] + mulscale30(yb2[w]-yb1[w],t);
+		inty = yb1w + mulscale30(yb2w-yb1w,t);
 		intz = oz1 + mulscale30(oz2-oz1,t);
-		xcross = xb1[w] + scale_approx(mulscale30(yb2[w],t),xb2[w]-xb1[w],inty);
+		xcross = xb1w + scale_approx(mulscale30(yb2w,t),xb2w-xb1w,inty);
 
 		//t = divscale30((x1<<4)-xcross*yb1[w],xcross*(yb2[w]-yb1[w])-((x2-x1)<<4));
 		//inty = yb1[w] + mulscale30(yb2[w]-yb1[w],t);
@@ -3948,13 +4024,13 @@ long wallmost(short *mostbuf, long w, long sectnum, char dastat)
 
 		if ((bad&3) == 2)
 		{
-			if (xb1[w] <= xcross) { z2 = intz; iy2 = inty; ix2 = xcross; }
-			clearbufbyte(&mostbuf[xcross+1],(xb2[w]-xcross)*sizeof(mostbuf[0]),0L);
+			if (xb1w <= xcross) { z2 = intz; iy2 = inty; ix2 = xcross; }
+			clearbufbyte(&mostbuf[xcross+1],(xb2w-xcross)*sizeof(mostbuf[0]),0L);
 		}
 		else
 		{
-			if (xcross <= xb2[w]) { z1 = intz; iy1 = inty; ix1 = xcross; }
-			clearbufbyte(&mostbuf[xb1[w]],(xcross-xb1[w]+1)*sizeof(mostbuf[0]),0L);
+			if (xcross <= xb2w) { z1 = intz; iy1 = inty; ix1 = xcross; }
+			clearbufbyte(&mostbuf[xb1w],(xcross-xb1w+1)*sizeof(mostbuf[0]),0L);
 		}
 	}
 
@@ -3962,9 +4038,9 @@ long wallmost(short *mostbuf, long w, long sectnum, char dastat)
 	{
 			//inty = intz / (globaldclip>>16)
 		t = divscale_approx(oz1-s3,s4-s3+oz1-oz2,30);
-		inty = yb1[w] + mulscale30(yb2[w]-yb1[w],t);
+		inty = yb1w + mulscale30(yb2w-yb1w,t);
 		intz = oz1 + mulscale30(oz2-oz1,t);
-		xcross = xb1[w] + scale_approx(mulscale30(yb2[w],t),xb2[w]-xb1[w],inty);
+		xcross = xb1w + scale_approx(mulscale30(yb2w,t),xb2w-xb1w,inty);
 
 		//t = divscale30((x1<<4)-xcross*yb1[w],xcross*(yb2[w]-yb1[w])-((x2-x1)<<4));
 		//inty = yb1[w] + mulscale30(yb2[w]-yb1[w],t);
@@ -3972,13 +4048,13 @@ long wallmost(short *mostbuf, long w, long sectnum, char dastat)
 
 		if ((bad&12) == 8)
 		{
-			if (xb1[w] <= xcross) { z2 = intz; iy2 = inty; ix2 = xcross; }
-			clearbufbyte(&mostbuf[xcross+1],(xb2[w]-xcross)*sizeof(mostbuf[0]),ydimen+(ydimen<<16));
+			if (xb1w <= xcross) { z2 = intz; iy2 = inty; ix2 = xcross; }
+			clearbufbyte(&mostbuf[xcross+1],(xb2w-xcross)*sizeof(mostbuf[0]),ydimen+(ydimen<<16));
 		}
 		else
 		{
-			if (xcross <= xb2[w]) { z1 = intz; iy1 = inty; ix1 = xcross; }
-			clearbufbyte(&mostbuf[xb1[w]],(xcross-xb1[w]+1)*sizeof(mostbuf[0]),ydimen+(ydimen<<16));
+			if (xcross <= xb2w) { z1 = intz; iy1 = inty; ix1 = xcross; }
+			clearbufbyte(&mostbuf[xb1w],(xcross-xb1w+1)*sizeof(mostbuf[0]),ydimen+(ydimen<<16));
 		}
 	}
 
@@ -4061,20 +4137,31 @@ void parascan (long dax1, long dax2, long sectnum, char dastat, long bunch)
 
 			if (parallaxtype == 0)
 			{
+				/* PS1: the product (j-halfxdimen)*n advances by n per column: add instead of multiplying */
+				long long acc;
+				long *lp = &lplc[xb1[z]], *le = &lplc[xb2[z]];
 				n = mulscale16(xdimenrecip,viewingrange);
-				for(j=xb1[z];j<=xb2[z];j++)
-					lplc[j] = (((mulscale23(j-halfxdimen,n)+globalang)&2047)>>k);
+				acc = (long long)(xb1[z]-halfxdimen)*n;
+				for(;lp<=le;lp++)
+				{
+					*lp = ((((long)(acc>>23)+globalang)&2047)>>k);
+					acc += n;
+				}
 			}
 			else
 			{
-				for(j=xb1[z];j<=xb2[z];j++)
-					lplc[j] = ((((long)radarang2[j]+globalang)&2047)>>k);
+				long *lp = &lplc[xb1[z]], *le = &lplc[xb2[z]];
+				const short *ra = &radarang2[xb1[z]];
+				for(;lp<=le;lp++,ra++)
+					*lp = ((((long)*ra+globalang)&2047)>>k);
 			}
 			if (parallaxtype == 2)
 			{
+				long *sp = &swplc[xb1[z]], *se = &swplc[xb2[z]];
+				const short *ra = &radarang2[xb1[z]];
 				n = mulscale16(xdimscale,viewingrange);
-				for(j=xb1[z];j<=xb2[z];j++)
-					swplc[j] = mulscale14(sintable[((long)radarang2[j]+512)&2047],n);
+				for(;sp<=se;sp++,ra++)
+					*sp = mulscale14(sintable[((long)*ra+512)&2047],n);
 			}
 			else
 				clearbuf((&swplc[xb1[z]]),xb2[z]-xb1[z]+1,mulscale16(xdimscale,viewingrange));
@@ -4088,15 +4175,21 @@ void parascan (long dax1, long dax2, long sectnum, char dastat, long bunch)
 				wallscan(x,xb1[z]-1,topptr,botptr,swplc,lplc);
 			else
 			{
+				long pv = lplc[x]>>m, v, xe = xb1[z];
 				j = x;
-				while (x < xb1[z])
+				while (x < xe)
 				{
-					n = l+pskyoff[lplc[x]>>m];
-					if (n != globalpicnum)
+					v = lplc[x]>>m;
+					if (v != pv) /* PS1: the tile only changes where the sky column does */
 					{
-						wallscan(j,x-1,topptr,botptr,swplc,lplc);
-						j = x;
-						globalpicnum = n;
+						pv = v;
+						n = l+pskyoff[v];
+						if (n != globalpicnum)
+						{
+							wallscan(j,x-1,topptr,botptr,swplc,lplc);
+							j = x;
+							globalpicnum = n;
+						}
 					}
 					x++;
 				}
@@ -4118,15 +4211,21 @@ void parascan (long dax1, long dax2, long sectnum, char dastat, long bunch)
 			wallscan(x,xb2[bunchlast[bunch]],topptr,botptr,swplc,lplc);
 		else
 		{
+			long pv = lplc[x]>>m, v, xe = xb2[bunchlast[bunch]];
 			j = x;
-			while (x <= xb2[bunchlast[bunch]])
+			while (x <= xe)
 			{
-				n = l+pskyoff[lplc[x]>>m];
-				if (n != globalpicnum)
+				v = lplc[x]>>m;
+				if (v != pv) /* PS1: the tile only changes where the sky column does */
 				{
-					wallscan(j,x-1,topptr,botptr,swplc,lplc);
-					j = x;
-					globalpicnum = n;
+					pv = v;
+					n = l+pskyoff[v];
+					if (n != globalpicnum)
+					{
+						wallscan(j,x-1,topptr,botptr,swplc,lplc);
+						j = x;
+						globalpicnum = n;
+					}
 				}
 				x++;
 			}

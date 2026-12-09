@@ -59,13 +59,24 @@ void __wrap_video_flip(void) { __real_video_flip(); }
 #define stack_probe_init()
 #endif
 
+#ifdef PS1_MATHTEST
+extern void engine_mathtest(void);   /* src/engine/engine.c */
+#endif
+
 int main(void)
 {
+#ifndef PS1_NOGTECLZ
+	/* PS1: enable coprocessor 2 (GTE): pragmas.h counts leading zeros with LZCS/LZCR (mtc2/mfc2) instead of libgcc's __clzsi2 */
+	{ unsigned sr; __asm__ volatile("mfc0 %0,$12\n\tnop" : "=r"(sr)); sr |= 0x40000000; __asm__ volatile("mtc0 %0,$12\n\tnop" : : "r"(sr)); }
+#endif
 	stack_probe_init();
 	video_init();
 	prof_init();
 	sprof_init();   /* PS1: PROF builds only */
 	pad_init();
 	pak_init();
+#ifdef PS1_MATHTEST
+	engine_mathtest();
+#endif
 	return duke_main();
 }

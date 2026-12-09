@@ -30,12 +30,17 @@ SCENES = {
     "corridor": ("-DPS1_WARP=11 -DPS1_WARPX=18816 -DPS1_WARPY=40992 -DPS1_WARPANG=1536 -DPS1_WARPSECT=133", 2600),
     "e1l2":     ("-DPS1_WARP=12", 2800),
     "e2l1":     ("-DPS1_WARP=21", 2800),
+    # heaviest views found by the level sweep (tools/tour.py, shots/tour_report.txt)
+    "e2l9":     ("-DPS1_WARP=29 -DPS1_WARPX=60544 -DPS1_WARPY=49920 -DPS1_WARPANG=1024 -DPS1_WARPSECT=192", 5200),
+    "e3l6":     ("-DPS1_WARP=36 -DPS1_WARPX=9600 -DPS1_WARPY=-29376 -DPS1_WARPANG=1792 -DPS1_WARPSECT=176", 5200),
+    "e1l7":     ("-DPS1_WARP=17 -DPS1_WARPX=512 -DPS1_WARPY=36864 -DPS1_WARPANG=768 -DPS1_WARPSECT=95", 4600),
 }
+DEFAULT_SCENES = "start,corridor,e1l2,e2l1"   # the quick set; add e2l9,e3l6,e1l7 for the heavy views
 
 
 def run_scene(tag, name, extra):
     flags, wait = SCENES[name]
-    bdir = "build-fc-%s-%s" % (tag, name)
+    bdir = "build-fc-%s" % name   # one build dir per scene, reused by every tag (each holds a 190 MB disc image)
     out = os.path.join(ROOT, "fc-" + tag)
     env = dict(os.environ, BUILD_DIR=bdir, EXTRA_CFLAGS=" ".join([COMMON, flags, extra]).strip())
     b = subprocess.run(["./build.sh", "iso"], cwd=ROOT, env=env, capture_output=True, text=True)
@@ -89,7 +94,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tag", required=True)
     ap.add_argument("--ref")
-    ap.add_argument("--scenes", default=",".join(SCENES))
+    ap.add_argument("--scenes", default=DEFAULT_SCENES)
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--flags", default="")
     a = ap.parse_args()

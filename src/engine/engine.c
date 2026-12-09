@@ -210,6 +210,10 @@ static inline long krecipasm(long i)
 	return (1L<<30)/i;   /* 32-bit division: 2^30/i fits for any i != 0 */
 }
 
+#ifdef PS1_MATHTEST
+void engine_mathtest(void) { ps1_mathtest(); }   /* PS1: pragmas.h self-test, called from main() */
+#endif
+
 static inline void settransnormal(void) {}
 static inline void settransreverse(void) {}
 

@@ -68,16 +68,47 @@ static void rend_setview(void) {}
 static void rend_begin_frame(void) { set_draw_offset(windowx1, windowy1); }
 static inline void rend_2d(void) { set_draw_offset(0, 0); }
 
+#ifdef PS1_PRIMHASH
+/* PS1 debug: FNV hash of every primitive written by the emit_quad family (pad bytes masked); printed for each 30th frame */
+static u32 ph_h, ph_n;
+static int ph_frame = -1;
+static void ph_prim(const void *prim)
+{
+	const u32 *w = prim;
+	int len = w[0] >> 24, i, f = video_frame();
+	if (f != ph_frame) {
+		if (ph_frame >= 0 && ph_frame % 30 == 0) dbg("PRIMHASH h=%08x n=%u\n", ph_h, ph_n);
+		ph_frame = f; ph_h = 2166136261u; ph_n = 0;
+	}
+	ph_n++;
+	for (i = 0; i <= len; i++) {
+		u32 v = w[i];
+		if (i == 0) v >>= 24;
+		else if (len == 12) { if (i == 4 || i == 7 || i == 10) v &= 0xffffff; else if (i == 9 || i == 12) v &= 0xffff; }
+		else if (len == 9) { if (i == 7 || i == 9) v &= 0xffff; }
+		else if (len == 8) { if (i == 3 || i == 5 || i == 7) v &= 0xffffff; }
+		ph_h = (ph_h ^ v) * 16777619u;
+	}
+}
+#define PH_PRIM(p) ph_prim(p)
+#else
+#define PH_PRIM(p) ((void)0)
+#endif
+
+static void set_twin_emit(u32 twin)
+{
+	u32 *p = prim_alloc(sizeof(DR_TWIN));
+	if (!p) return;
+	p[0] = 0x01ffffffu;     /* len 1, end of list */
+	p[1] = twin;
+	prim_chain(p);
+	PH_PRIM(p);
+	last_twin = twin;
+}
+
 static inline void set_twin(u32 twin)
 {
-	DR_TWIN *p;
-	if (twin == last_twin) return;
-	p = prim_alloc(sizeof(DR_TWIN));
-	if (!p) return;
-	setlen(p, 1);
-	p->code[0] = twin;
-	prim_link(p);
-	last_twin = twin;
+	if (twin != last_twin) set_twin_emit(twin);
 }
 
 /* Present the last frame again with the current tint (palette fades on static screens). */
@@ -152,39 +183,76 @@ static void rend_end_frame(void)
 
 static inline int floordiv(int a, int b) { return (a >= 0) ? a / b : -((-a + b - 1) / b); }
 
+/* floordiv(a, b) * b for b > 0 with a single division */
+static inline int floor_base(int a, int b)
+{
+	int r = a % b, base = a - r;
+	return r < 0 ? base - b : base;
+}
+
 /* PS1: the 3D emitters stop PRIM_RESERVE bytes before the end of the primitive buffer so that the 2D
    overlay emitted after the 3D pass (weapon, HUD, menus via rotatesprite, and the tint) always fits. */
 static inline int prim_3d_full(void) { return !rend_in_2d && (prim_end - prim_cur) < PRIM_RESERVE; }
 
+/* PS1: primitives are written with whole-word stores (colour + code, xy, uv + clut/tpage); the unused pad
+   bytes are zero.  QV starts with the GPU's own xy word (short x, y). */
+typedef u32 __attribute__((may_alias)) u32a;
+typedef u16 __attribute__((may_alias)) u16a;
+_Static_assert(__builtin_offsetof(QV, x) == 0 && __builtin_offsetof(QV, y) == 2 && __builtin_offsetof(QV, u) == 4 && sizeof(QV) == 16, "QV layout");
+_Static_assert(__builtin_offsetof(TexRef, w) == 4 && __builtin_offsetof(TexRef, bw) == 8 && __builtin_offsetof(TexRef, twin) == 12 &&
+               __builtin_offsetof(TexRef, shift) == __builtin_offsetof(TexRef, npieces) + 1 && __builtin_offsetof(TexRef, npieces) % 2 == 0, "TexRef layout");
+_Static_assert(sizeof(POLY_GT4) == 52 && sizeof(POLY_FT4) == 40 && sizeof(POLY_G4) == 36 && sizeof(DR_TWIN) == 8, "primitive sizes");
+#define QV_XY(v)   (*(const u32a *)(v))
+#define GRAY(c)    ((u32)(c) * 0x010101u)
+#define UVW(u, v)  ((u32)((u) & 255) | (u32)((v) & 255) << 8)
+
+/* uv0..uv3: u | v << 8 of each corner */
+static inline void quad_write(const TexRef *ref, u16 clut, const QV *q, int trans, int gouraud, u32 uv0, u32 uv1, u32 uv2, u32 uv3)
+{
+	u32 *p = (u32 *)prim_cur;
+	u32 code = trans ? 2 : 0;
+	if (gouraud) {
+		if ((u8 *)p + sizeof(POLY_GT4) > prim_end) { video_dropped_prims++; return; }
+		prim_cur = (u8 *)p + sizeof(POLY_GT4);
+		p[0] = 0x0cffffffu;
+		p[1] = GRAY(q[0].c) | (0x3c | code) << 24;
+		p[2] = QV_XY(q + 0);
+		p[3] = uv0 | (u32)clut << 16;
+		p[4] = GRAY(q[1].c);
+		p[5] = QV_XY(q + 1);
+		p[6] = uv1 | (u32)ref->tpage << 16;
+		p[7] = GRAY(q[2].c);
+		p[8] = QV_XY(q + 2);
+		p[9] = uv2;
+		p[10] = GRAY(q[3].c);
+		p[11] = QV_XY(q + 3);
+		p[12] = uv3;
+	} else {
+		if ((u8 *)p + sizeof(POLY_FT4) > prim_end) { video_dropped_prims++; return; }
+		prim_cur = (u8 *)p + sizeof(POLY_FT4);
+		p[0] = 0x09ffffffu;
+		p[1] = GRAY(q[0].c) | (0x2c | code) << 24;
+		p[2] = QV_XY(q + 0);
+		p[3] = uv0 | (u32)clut << 16;
+		p[4] = QV_XY(q + 1);
+		p[5] = uv1 | (u32)ref->tpage << 16;
+		p[6] = QV_XY(q + 2);
+		p[7] = uv2;
+		p[8] = QV_XY(q + 3);
+		p[9] = uv3;
+	}
+	prim_chain(p);
+	PH_PRIM(p);
+}
+
 static void emit_quad_final(const TexRef *ref, u16 clut, const QV *q, int trans, int gouraud, int ubase, int vbase, int uadd, int vadd)
 {
+	int ub = uadd - ubase, vb = vadd - vbase;
 	if (prim_3d_full()) { rend_dropped_3d++; return; }
 	PROF_COUNT(prof_nquad, 1);
 	set_twin(ref->twin);
-	if (gouraud) {
-		POLY_GT4 *p = prim_alloc(sizeof(POLY_GT4));
-		if (!p) return;
-		setPolyGT4(p);
-		setXY4(p, q[0].x, q[0].y, q[1].x, q[1].y, q[2].x, q[2].y, q[3].x, q[3].y);
-		setUV4(p, q[0].u - ubase + uadd, q[0].v - vbase + vadd, q[1].u - ubase + uadd, q[1].v - vbase + vadd,
-			   q[2].u - ubase + uadd, q[2].v - vbase + vadd, q[3].u - ubase + uadd, q[3].v - vbase + vadd);
-		setRGB0(p, q[0].c, q[0].c, q[0].c); setRGB1(p, q[1].c, q[1].c, q[1].c);
-		setRGB2(p, q[2].c, q[2].c, q[2].c); setRGB3(p, q[3].c, q[3].c, q[3].c);
-		p->tpage = ref->tpage; p->clut = clut;
-		setSemiTrans(p, trans);
-		prim_link(p);
-	} else {
-		POLY_FT4 *p = prim_alloc(sizeof(POLY_FT4));
-		if (!p) return;
-		setPolyFT4(p);
-		setXY4(p, q[0].x, q[0].y, q[1].x, q[1].y, q[2].x, q[2].y, q[3].x, q[3].y);
-		setUV4(p, q[0].u - ubase + uadd, q[0].v - vbase + vadd, q[1].u - ubase + uadd, q[1].v - vbase + vadd,
-			   q[2].u - ubase + uadd, q[2].v - vbase + vadd, q[3].u - ubase + uadd, q[3].v - vbase + vadd);
-		setRGB0(p, q[0].c, q[0].c, q[0].c);
-		p->tpage = ref->tpage; p->clut = clut;
-		setSemiTrans(p, trans);
-		prim_link(p);
-	}
+	quad_write(ref, clut, q, trans, gouraud, UVW(q[0].u + ub, q[0].v + vb), UVW(q[1].u + ub, q[1].v + vb),
+	           UVW(q[2].u + ub, q[2].v + vb), UVW(q[3].u + ub, q[3].v + vb));
 }
 
 static inline void qv_mid(QV *m, const QV *a, const QV *b)
@@ -292,15 +360,12 @@ static void emit_quad_pieces(const TexRef *ref, u16 clut, const QV *q, int trans
 
 /* q: 0=TL 1=TR 2=BL 3=BR; u,v in full-resolution texels of the tile */
 static int emit_single_v;   /* set by wall_spans for masked quads: V never repeats (see emit_quad) */
-static void emit_quad(const TexRef *ref, u16 clut, const QV *q, int trans, int gouraud, int depth)
+/* general case: multi-piece tiles, texture-period splits, midpoint splits, clamping (depth > 0: sub-quads) */
+static void emit_quad_slow(const TexRef *ref, u16 clut, const QV *q, int trans, int gouraud, int depth)
 {
 	int umin, umax, vmin, vmax, i, ubase, vbase, ulim, vlim, uadd, vadd, uneed, vneed;
 	int wrapw = (ref->w == ref->bw), wraph = (ref->h == ref->bh);
 	QV hq[4], vq[4];
-	if (depth == 0 && prim_3d_full()) { rend_dropped_3d++; return; }
-#ifdef PS1_PROF
-	if (depth == 0 && ref->shift == 2) prof_ph++;
-#endif
 
 	if (ref->shift && depth == 0) {
 		for (i = 0; i < 4; i++) { hq[i] = q[i]; hq[i].u >>= ref->shift; hq[i].v >>= ref->shift; }
@@ -416,28 +481,97 @@ clamp:
 	emit_quad_final(ref, clut, q, trans, gouraud, ubase, vbase, uadd, vadd);
 }
 
+/* PS1: do [lo, hi] of one axis lie inside a single texture period?  Returns 0 if they need a split (or clamping);
+   else *bias = texture offset in the page - period base, so that texel = coordinate + bias (see emit_quad_slow). */
+static inline int axis_fit(int lo, int hi, int n /* tile size on this axis */, int wrap, int off /* ref->u or ref->v */, int *bias)
+{
+	int base, lim, add;
+	if (wrap) { base = lo & ~(n - 1); lim = 255; add = 0; }
+	else {
+		base = ((u32)lo < (u32)n) ? 0 : floor_base(lo, n);
+		add = off; lim = (off + n <= 255) ? n : n - 1;
+	}
+	if (hi - base > lim) return 0;
+	*bias = add - base;
+	return 1;
+}
+
+static inline void minmax4(int a, int b, int c, int d, int *lo, int *hi)
+{
+	int t;
+	if (a > b) { t = a; a = b; b = t; }
+	if (c > d) { t = c; c = d; d = t; }
+	*lo = a < c ? a : c; *hi = b > d ? b : d;
+}
+
+/* PS1: a single-piece tile whose quad lies inside one texture period (the common case) is written directly;
+   everything else (multi-piece tiles, period splits, clamping) goes through emit_quad_slow, which recurses. */
+#ifdef PS1_QSTAT
+static int qs[16], qsn;
+#define QS(i) (qs[i]++)
+#else
+#define QS(i) ((void)0)
+#endif
+static void emit_quad(const TexRef *ref, u16 clut, const QV *q, int trans, int gouraud, int depth)
+{
+#ifdef PS1_QSTAT
+	if (++qsn == 4000) { dbg("QSTAT calls %d: d0 fast %d, d0 npieces %d single_v %d ufail %d vfail %d | d>0 fast %d slow %d | shift %d wrapw %d nonwrapw %d wraph %d nonwraph %d\n", 4000, qs[0], qs[1], qs[2], qs[3], qs[4], qs[5], qs[6], qs[7], qs[8], qs[9], qs[10], qs[11], qs[12]); qsn = 0; for (int i = 0; i < 16; i++) qs[i] = 0; }
+#endif
+	const u32a *rw = (const u32a *)ref;
+	u32 whw = rw[1], bwh = rw[2];                       /* w | h << 16, bw | bh << 16 */
+	u32 ns = *(const u16a *)&ref->npieces;              /* npieces | shift << 8 */
+	if (depth == 0) {
+		if (prim_3d_full()) { rend_dropped_3d++; return; }
+#ifdef PS1_PROF
+		if ((ns >> 8) == 2) prof_ph++;
+#endif
+	}
+	if ((ns & 255) != 1) QS(depth ? 7 : 1);
+	else if (emit_single_v && ((whw ^ bwh) >> 16)) QS(depth ? 7 : 2);
+	if ((ns & 255) == 1 && !(emit_single_v && ((whw ^ bwh) >> 16))) {
+		int sh = depth ? 0 : (int)(ns >> 8);
+		int u0 = q[0].u >> sh, u1 = q[1].u >> sh, u2 = q[2].u >> sh, u3 = q[3].u >> sh;
+		int v0 = q[0].v >> sh, v1 = q[1].v >> sh, v2 = q[2].v >> sh, v3 = q[3].v >> sh;
+		int lo, hi, ub, vb;
+		minmax4(u0, u1, u2, u3, &lo, &hi);
+		if (!axis_fit(lo, hi, whw & 0xffff, !((whw ^ bwh) & 0xffff), ref->u, &ub)) { QS(depth ? 7 : 3); goto slow; }
+		minmax4(v0, v1, v2, v3, &lo, &hi);
+		if (!axis_fit(lo, hi, whw >> 16, !((whw ^ bwh) >> 16), ref->v, &vb)) { QS(depth ? 7 : 4); goto slow; }
+		QS(depth ? 6 : 0); if (sh) QS(8); if (!((whw ^ bwh) & 0xffff)) QS(9); else QS(10); if (!((whw ^ bwh) >> 16)) QS(11); else QS(12);
+		if (depth && prim_3d_full()) { rend_dropped_3d++; return; }
+		PROF_COUNT(prof_nquad, 1);
+		set_twin(rw[3]);
+		quad_write(ref, clut, q, trans, gouraud, (u0 + ub) | (v0 + vb) << 8, (u1 + ub) | (v1 + vb) << 8,
+		           (u2 + ub) | (v2 + vb) << 8, (u3 + ub) | (v3 + vb) << 8);
+		return;
+	}
+slow:
+	emit_quad_slow(ref, clut, q, trans, gouraud, depth);
+}
+
 /* untextured fallback while a tile is streaming in */
 static void emit_flat(const QV *q, u16 col15, int trans)
 {
 #ifdef PS1_PROF
 	prof_flat++;
 #endif
-	POLY_G4 *p = prim_3d_full() ? NULL : prim_alloc(sizeof(POLY_G4));
-	int r = (col15 & 31) << 3, g = ((col15 >> 5) & 31) << 3, b = ((col15 >> 10) & 31) << 3, i;
+	u32 *p = prim_3d_full() ? NULL : prim_alloc(sizeof(POLY_G4));
+	int r = (col15 & 31) << 3, g = ((col15 >> 5) & 31) << 3, b = ((col15 >> 10) & 31) << 3;
 	if (!p) { rend_dropped_3d++; return; }
-	setPolyG4(p);
-	setXY4(p, q[0].x, q[0].y, q[1].x, q[1].y, q[2].x, q[2].y, q[3].x, q[3].y);
-	{
-		int c0 = q[0].c, c1 = q[1].c, c2 = q[2].c, c3 = q[3].c;
-		/* c is brightness 0..128 (128 = neutral) */
-		setRGB0(p, r * c0 >> 7, g * c0 >> 7, b * c0 >> 7);
-		setRGB1(p, r * c1 >> 7, g * c1 >> 7, b * c1 >> 7);
-		setRGB2(p, r * c2 >> 7, g * c2 >> 7, b * c2 >> 7);
-		setRGB3(p, r * c3 >> 7, g * c3 >> 7, b * c3 >> 7);
-	}
-	(void)i;
-	setSemiTrans(p, trans);
-	prim_link(p);
+	/* c is brightness 0..128 (128 = neutral) */
+#define FLAT_RGB(c) ((u32)((r * (c) >> 7) & 255) | (u32)((g * (c) >> 7) & 255) << 8 | (u32)((b * (c) >> 7) & 255) << 16)
+	p[0] = 0x08ffffffu;
+	p[1] = FLAT_RGB(q[0].c) | (u32)(0x38 | (trans ? 2 : 0)) << 24;
+	p[2] = QV_XY(q + 0);
+	p[3] = FLAT_RGB(q[1].c);
+	p[4] = QV_XY(q + 1);
+	p[5] = FLAT_RGB(q[2].c);
+	p[6] = QV_XY(q + 2);
+	p[7] = FLAT_RGB(q[3].c);
+	p[8] = QV_XY(q + 3);
+#undef FLAT_RGB
+	prim_chain(p);
+	PH_PRIM(p);
 }
 
 /* ---- wall-type spans ---------------------------------------------------- */
@@ -448,14 +582,17 @@ static inline int wall_bright(long swal)
 }
 
 /* v texel (unwrapped) at column with scale sw, screen row y */
-static inline int wall_v(long sw, long y)
+/* PS1: the 64-bit sum zd + vince*m is kept as a (hi,lo) register pair and shifted by hand (no __ashrdi3) */
+static inline int wall_v(long vince, long y)
 {
-	long vince = sw * globalyscale;   /* 32-bit like the software renderer */
 	long long v = (long long)(unsigned long)globalzd + (long long)vince * (y - globalhoriz + 1);
-	v >>= globalshiftval;
-	if (v > (1 << 28)) v = (1 << 28);
-	if (v < -(1 << 28)) v = -(1 << 28);
-	return (int)v;
+	long hi = (long)(v >> 32), s = globalshiftval, r;
+	if (s >= 32) r = hi;
+	else if ((unsigned long)((hi >> (s - 1)) + 1) > 1) return hi < 0 ? -(1 << 28) : (1 << 28);   /* beyond 32 bits after the shift: clamps */
+	else r = (long)(((unsigned long)hi << (32 - s)) | ((unsigned long)v >> s));
+	if (r > (1 << 28)) r = (1 << 28);
+	if (r < -(1 << 28)) r = -(1 << 28);
+	return (int)r;
 }
 
 
@@ -517,15 +654,106 @@ static inline long strip_fit(const short *top, const short *bot, long x2, long x
 	}
 }
 
+/* PS1: wall_spans keeps the clipped top/bot of a column in one word, bot * 65536 + top (top is never negative),
+   so that every later pass reads a column with a single load (RAM reads are the expensive part on the PS1). */
+#define WTOP(w) ((int)((w) & 0xFFFF))
+#define WBOT(w) ((int)(w) >> 16)
+
+static inline __attribute__((always_inline)) unsigned wclip_col(int t0, int b0, int ct, int cb, int yd, const int ext_t, const int ext_b)
+{
+	int t = t0, b = b0;
+	if (t < ct) t = ct;
+	if (b > cb) b = cb;
+	if (t < 0) t = 0;
+	if (b > yd) b = yd;
+	if (t < b) {   /* PS1: run past the boundary into the free rows (see EDGE_EXT) */
+		if (ext_t) { int e = t0 - EDGE_EXT; if (e < ct) e = ct; if (e < 0) e = 0; if (e < t) t = e; }
+		if (ext_b) { int e = b0 + EDGE_EXT; if (e > cb) e = cb; if (e > yd) e = yd; if (e > b) b = e; }
+	}
+	return ((unsigned)b << 16) + (unsigned)(t & 0xFFFF);
+}
+
+/* clip columns [x1, x2] of uwal/dwal against clipT/clipB (rows shifted down by off) into tb[] */
+static inline __attribute__((always_inline)) void wclip_run(unsigned *tb, const short *pu, const short *pd, const short *cT, const short *cB,
+	long cnt, int off, int yd, const int ext_t, const int ext_b)
+{
+	unsigned *pw = tb;
+	/* paired 32-bit loads need the four sources to share their 4-byte alignment */
+	if (((((unsigned long)pu ^ (unsigned long)pd) | ((unsigned long)pu ^ (unsigned long)cT) | ((unsigned long)pu ^ (unsigned long)cB)) & 2) == 0) {
+		if ((unsigned long)pu & 2) {
+			*pw++ = wclip_col(*pu++, *pd++, *cT++ - off, *cB++ - off, yd, ext_t, ext_b);
+			cnt--;
+		}
+		while (cnt >= 2) {
+			unsigned a = *(const u32a *)pu, b = *(const u32a *)pd, c = *(const u32a *)cT, d = *(const u32a *)cB;
+			pu += 2; pd += 2; cT += 2; cB += 2;
+			pw[0] = wclip_col((short)a, (short)b, (short)c - off, (short)d - off, yd, ext_t, ext_b);
+			pw[1] = wclip_col((int)a >> 16, (int)b >> 16, ((int)c >> 16) - off, ((int)d >> 16) - off, yd, ext_t, ext_b);
+			pw += 2; cnt -= 2;
+		}
+	}
+	while (cnt > 0) {
+		*pw++ = wclip_col(*pu++, *pd++, *cT++ - off, *cB++ - off, yd, ext_t, ext_b);
+		cnt--;
+	}
+}
+
+/* strip_right_edge on the packed columns */
+static inline void wstrip_right_edge(const unsigned *tb, long x2, long xa, long xb, int *topR, int *botR)
+{
+	unsigned w = tb[xb + 1];
+	if (xb + 1 <= x2 && WTOP(w) < WBOT(w)) { *topR = WTOP(w); *botR = WBOT(w); }
+	else if (xb > xa) {
+		unsigned w1 = tb[xb], w0 = tb[xb - 1];
+		*topR = 2 * WTOP(w1) - WTOP(w0); *botR = 2 * WBOT(w1) - WBOT(w0);
+	} else { w = tb[xa]; *topR = WTOP(w); *botR = WBOT(w); }
+	if (*topR < 0) *topR = 0;
+	if (*botR > ydimen) *botR = ydimen;
+	if (*botR < *topR) *botR = *topR;
+}
+
+/* chord_ok2 on the packed columns: |(acc >> 16) - v| <= STRIP_EPS  <=>  (unsigned)(acc + (EPS << 16) - (v << 16)) < (2 * EPS + 1) << 16 */
+static inline int wchord_ok(const unsigned *tb, long xa, long xb, int tR, int bR)
+{
+	long n = xb + 1 - xa;
+	const unsigned *p, *pe;
+	unsigned w = tb[xa], tacc, bacc;
+	int tstep, bstep;
+	if (n <= 2) return 1;
+	tstep = (tR - WTOP(w)) * (int)strip_recip[n];
+	bstep = (bR - WBOT(w)) * (int)strip_recip[n];
+	tacc = ((unsigned)WTOP(w) << 16) + (1 << 15) + (STRIP_EPS << 16);
+	bacc = ((unsigned)WBOT(w) << 16) + (1 << 15) + (STRIP_EPS << 16);
+	p = tb + xa + 1; pe = tb + xb + 1;
+	do {
+		w = *p++;
+		tacc += tstep; bacc += bstep;
+		if (!(((tacc - (w << 16)) < ((2 * STRIP_EPS + 1) << 16)) & ((bacc - (w & 0xFFFF0000u)) < ((2 * STRIP_EPS + 1) << 16)))) return 0;
+	} while (p < pe);
+	return 1;
+}
+
+/* strip_fit on the packed columns; also returns the right edge of the final strip */
+static inline long wstrip_fit(const unsigned *tb, long x2, long xa, long xb, int *tR, int *bR)
+{
+	for (;;) {
+		wstrip_right_edge(tb, x2, xa, xb, tR, bR);
+		if (xb <= xa || wchord_ok(tb, xa, xb, *tR, *bR)) return xb;
+		xb = xa + ((xb - xa) >> 1);
+	}
+}
+
 /* mode: 0 solid (clip umost/dmost), 1 masked (clip view window), 2 translucent masked */
 static void wall_spans(long x1, long x2, short *uwal, short *dwal, long *swal, long *lwal, int mode)
 {
-	long x, xa, xb, xr, tsizx, tsizy;
-	int have, trans = (mode == 2), ext_t, ext_b;
+	long x, xa, xb, xr, tsizx, tsizy, xnext = -1, yscale;
+	int have, trans = (mode == 2), ext_t, ext_b, clut_ok = 0;
+	int pv1 = 0, pv3 = 0, pc1 = 0;   /* right-edge v / brightness of the previous strip (= left edge of the next one) */
+	long pur = 0;
 	TexRef ref;
-	u16 clut;
+	u16 clut = 0;
 	short *clipT, *clipB;
-	static short top[MAXXDIM + 2], bot[MAXXDIM + 2];
+	static unsigned tb[MAXXDIM + 2];
 
 	tsizx = tilesizx[globalpicnum]; tsizy = tilesizy[globalpicnum];
 	if ((tsizx <= 0) || (tsizy <= 0)) return;
@@ -537,7 +765,7 @@ static void wall_spans(long x1, long x2, short *uwal, short *dwal, long *swal, l
 
 	setgotpic(globalpicnum);
 	have = tex_lookup(globalpicnum, 0, &ref);
-	clut = clut_get(globalpal, mode == 0);
+	if (!have && mode != 0) return;   /* PS1: nothing is drawn for a masked wall whose tile is not resident */
 
 	if (mode == 0) { clipT = umost; clipB = dmost; }
 	else { clipT = &startumost[windowx1]; clipB = &startdmost[windowx1]; }
@@ -545,63 +773,90 @@ static void wall_spans(long x1, long x2, short *uwal, short *dwal, long *swal, l
 	ext_b = (mode == 0) && (dwal == dwall || dwal == uplc);
 	ext_t = (mode == 0) && (uwal == uwall || uwal == dplc);
 
-	for (x = x1; x <= x2; x++) {
-		int t = uwal[x], b = dwal[x];
-		int ct = clipT[x], cb = clipB[x];
-		if (mode != 0) { ct -= windowy1; cb -= windowy1; }
-		if (t < ct) t = ct;
-		if (b > cb) b = cb;
-		if (t < 0) t = 0;
-		if (b > ydimen) b = ydimen;
-		if (t < b) {   /* PS1: run past the boundary into the free rows (see EDGE_EXT) */
-			if (ext_t) { int e = uwal[x] - EDGE_EXT; if (e < ct) e = ct; if (e < 0) e = 0; if (e < t) t = e; }
-			if (ext_b) { int e = dwal[x] + EDGE_EXT; if (e > cb) e = cb; if (e > ydimen) e = ydimen; if (e > b) b = e; }
-		}
-		top[x] = t; bot[x] = b;
+	{
+		const short *pu = uwal + x1, *pd = dwal + x1, *cT = clipT + x1, *cB = clipB + x1;
+		int off = (mode != 0) ? (int)windowy1 : 0, yd = (int)ydimen;
+		if (!(ext_t | ext_b)) wclip_run(tb + x1, pu, pd, cT, cB, x2 - x1 + 1, off, yd, 0, 0);
+		else wclip_run(tb + x1, pu, pd, cT, cB, x2 - x1 + 1, off, yd, ext_t, ext_b);
 	}
 
 	PROF_COUNT(pc_wcols, x2 - x1 + 1);
+	yscale = globalyscale;
 	x = x1;
 	while (x <= x2) {
-		long swa, swr, ua, ur;
+		long swa, swr, ua, ur, xlim;
 		QV q[4];
+		unsigned w;
 		int topL, botL, topR, botR;
-		if (top[x] >= bot[x]) { x++; continue; }
+		w = tb[x];
+		if (WTOP(w) >= WBOT(w)) { x++; continue; }
 		if (prim_3d_full()) { rend_dropped_3d++; return; }
 		xa = x; xb = x;
 		swa = swal[xa];
-		while (xb + 1 <= x2 && (xb + 1 - xa) < MAXSTRIP) {
-			long xn = xb + 1;
-			long swn = swal[xn];
-			if (top[xn] >= bot[xn]) break;
-			if (swn * 4 > swa * 5 || swn * 5 < swa * 4) break;
-			if (xn - xa >= 2) {
-				if (klabs(top[xn] - 2 * top[xn - 1] + top[xn - 2]) > 1) break;
-				if (klabs(bot[xn] - 2 * bot[xn - 1] + bot[xn - 2]) > 1) break;
+		topL = WTOP(w); botL = WBOT(w);
+		xlim = xa + MAXSTRIP - 1; if (xlim > x2) xlim = x2;
+		if (xb < xlim) {
+			/* columns are merged while 4 * swn <= 5 * swa and 5 * swn >= 4 * swa, i.e. lo <= swn <= hi */
+			long hi = (swa * 5) >> 2, lo;
+			unsigned span;
+			if (swa > 0) lo = (swa * 4 + 4) / 5; else lo = -((-swa * 4) / 5);
+			span = (unsigned)(hi - lo);
+			if (hi < lo || swa > 0x0FFFFFFF || swa < -0x0FFFFFFF) xlim = xa;
+			else {
+				const unsigned *pw = tb + xa + 1, *pe = tb + xlim;
+				const long *ps = swal + xa + 1;
+				unsigned w1 = *pw++, d1, wn, D, E;
+				long swn = *ps++;
+				/* first column after xa: no second difference yet */
+				if (WTOP(w1) < WBOT(w1) && (unsigned)(swn - lo) <= span) {
+					xb = xa + 1;
+					d1 = w1 - w;
+					/* second differences of top and bot as one packed word: both must be within [-1, 1] */
+					while (pw <= pe) {
+						wn = *pw++; swn = *ps++;
+						if (WTOP(wn) >= WBOT(wn)) break;
+						if ((unsigned)(swn - lo) > span) break;
+						D = (wn - w1) - d1;
+						E = D + 0x00010001u;
+						if ((E & 0xFFFCFFFCu) | (E & (E >> 1) & 0x00010001u)) break;
+						d1 = wn - w1; w1 = wn; xb++;
+					}
+				}
 			}
-			xb = xn;
 		}
-		xb = strip_fit(top, bot, x2, xa, xb);
+		xb = wstrip_fit(tb, x2, xa, xb, &topR, &botR);
 		xr = xb + 1; PROF_COUNT(pc_wstrips, 1);
-		topL = top[xa]; botL = bot[xa];
-		if (xb + 1 <= x2 && top[xb + 1] < bot[xb + 1]) { topR = top[xb + 1]; botR = bot[xb + 1]; }
-		else if (xb > xa) { topR = 2 * top[xb] - top[xb - 1]; botR = 2 * bot[xb] - bot[xb - 1]; }
-		else { topR = topL; botR = botL; }
-		if (topR < 0) topR = 0;
-		if (botR > ydimen) botR = ydimen;
-		if (botR < topR) botR = topR;
-		ua = lwal[xa] + globalxpanning;
-		if (xb + 1 <= x2) { ur = lwal[xb + 1] + globalxpanning; swr = swal[xb + 1]; }
+		if (xr <= x2) { ur = lwal[xr] + globalxpanning; swr = swal[xr]; }
 		else if (xb > xa) { ur = 2 * lwal[xb] - lwal[xb - 1] + globalxpanning; swr = 2 * swal[xb] - swal[xb - 1]; }
-		else { ur = ua + 1; swr = swa; }
-		if (swr <= 0) swr = swa;
-
-		q[0].x = SCR_X3D(xa); q[0].y = topL; q[0].u = ua; q[0].v = wall_v(swa, topL); q[0].c = wall_bright(swa);
-		q[1].x = SCR_X3D(xr); q[1].y = topR; q[1].u = ur; q[1].v = wall_v(swr, topR); q[1].c = wall_bright(swr);
-		q[2].x = SCR_X3D(xa); q[2].y = botL; q[2].u = ua; q[2].v = wall_v(swa, botL); q[2].c = q[0].c;
-		q[3].x = SCR_X3D(xr); q[3].y = botR; q[3].u = ur; q[3].v = wall_v(swr, botR); q[3].c = q[1].c;
-		if (have) { emit_single_v = (mode != 0); emit_quad(&ref, clut, q, trans, 1, 0); emit_single_v = 0; }
-		else if (mode == 0) emit_flat(q, tileavg[globalpicnum], 0);
+		else { ur = lwal[xa] + globalxpanning + 1; swr = swa; }
+		q[0].x = SCR_X3D(xa); q[0].y = topL;
+		q[1].x = SCR_X3D(xr); q[1].y = topR;
+		q[2].x = SCR_X3D(xa); q[2].y = botL;
+		q[3].x = SCR_X3D(xr); q[3].y = botR;
+		if (have) {
+			long vinceL, vinceR;
+			if (!clut_ok) { clut = clut_get(globalpal, mode == 0); clut_ok = 1; }
+			if (xa == xnext) {   /* the left edge is the previous strip's right edge (same column, same values) */
+				q[0].u = q[2].u = (int)pur; q[0].v = pv1; q[2].v = pv3; q[0].c = q[2].c = pc1;
+			} else {
+				ua = lwal[xa] + globalxpanning;
+				vinceL = swa * yscale;
+				q[0].u = q[2].u = ua; q[0].v = wall_v(vinceL, topL); q[2].v = wall_v(vinceL, botL);
+				q[0].c = q[2].c = wall_bright(swa);
+			}
+			xnext = (xr <= x2 && swr > 0) ? xr : -1;
+			if (swr <= 0) swr = swa;
+			vinceR = swr * yscale;
+			q[1].u = q[3].u = ur; q[1].v = wall_v(vinceR, topR); q[3].v = wall_v(vinceR, botR);
+			q[1].c = q[3].c = wall_bright(swr);
+			pur = ur; pv1 = q[1].v; pv3 = q[3].v; pc1 = q[1].c;
+			emit_single_v = (mode != 0); emit_quad(&ref, clut, q, trans, 1, 0); emit_single_v = 0;
+		} else {   /* mode 0 */
+			if (swr <= 0) swr = swa;
+			q[0].c = q[2].c = wall_bright(swa);
+			q[1].c = q[3].c = wall_bright(swr);
+			emit_flat(q, tileavg[globalpicnum], 0);
+		}
 		x = xb + 1;
 	}
 }
@@ -630,71 +885,66 @@ static int pm_mode;
 static long pm_dax1;     /* first column for slope accumulators */
 static int pm_xbits, pm_ybits;
 
-static inline long horiz_r(long y)
+/* PS1: clamp28(p >> (32 - bits)) from the two halves of the 64-bit product: no variable 64-bit shift or compare.
+   With hi inside [-lim, lim), lim = 1 << (28 - bits), the shifted value is (hi << bits) + (lo >> (32 - bits)) and
+   lies in [-2^28, 2^28); outside it the clamp decides. */
+static inline int uv_fin(long long p, int bits, int lim)
 {
-	long i = y - globalhoriz + horizycent;
-	if (i < 0) i = 0;
-	if (i >= ydim * 4) i = ydim * 4 - 1;
-	return horizlookup2[i];
+	int hi = (int)(p >> 32);
+	if ((unsigned)hi + (unsigned)lim < (unsigned)lim * 2u)
+		return (int)((unsigned)hi << bits) + (int)(((unsigned)p >> 1) >> (31 - bits));
+	return hi < 0 ? -(1 << 28) : (1 << 28);
 }
 
-static inline long horiz_r1(long y)
-{
-	long i = y - globalhoriz + horizycent;
-	if (i < 0) i = 0;
-	if (i >= ydim * 4) i = ydim * 4 - 1;
-	return horizlookup[i];
-}
+static int pm_xlim, pm_ylim;   /* 1 << (28 - pm_xbits), 1 << (28 - pm_ybits) for uv_fin() */
 
-static inline int clamp28(long long v)
+/* sloped planes: texel coordinates + brightness at screen point (x,y) */
+static inline void plane_vertex_slope(QV *q, long x, long sx, int y)
 {
-	if (v > (1 << 28)) return (1 << 28);
-	if (v < -(1 << 28)) return -(1 << 28);
-	return (int)v;
-}
-
-/* texel coordinates + brightness at screen point (x,y) for the current plane */
-static void plane_uv(long x, long y, int *u, int *v, int *c)
-{
-	long long uu, vv;
-	switch (pm_mode) {
-	case PM_FLAT: {
-		long r = horiz_r(y);
-		uu = ((long long)r * (globaly1 + globalx1 * x) + (long long)globalxpanning) >> (32 - pm_xbits);
-		vv = ((long long)r * (globalx2 + globaly2 * x) + (long long)globalypanning) >> (32 - pm_ybits);
-		*c = shadebright[getpalookup(mulscale16(r, globvis), globalshade)];
-		break;
-	}
-	case PM_FLOORSPRITE: {
-		long vy = mulscale20(globalzd, horiz_r1(y));
-		uu = ((((long long)(globalx2 * x + globalx1) * vy) >> 14) + (long long)globalxpanning) >> (32 - pm_xbits);
-		vv = ((((long long)(globaly2 * x + globaly1) * vy) >> 14) + (long long)globalypanning) >> (32 - pm_ybits);
-		*c = shadebright[getpalookup(mulscale28(klabs(vy), globvis), globalshade)];
-		break;
-	}
-	default: { /* PM_SLOPE */
-		long dx = x - pm_dax1;
-		long gx2 = globalx2 + globalx * dx, gy2 = globaly2 + globaly * dx;
-		long D = mulscale16(y, globalzd) + ((globalzx + globalz * dx) >> 6);
-		long rec;
-		if (D == 0) D = 1;
-		rec = krecipasm(D >> 3);
-		uu = ((long long)globalx1 + (((long long)(gx2 >> 10) * rec) << 3)) >> (32 - pm_xbits);
-		vv = ((long long)globaly1 + (((long long)(gy2 >> 10) * rec) << 3)) >> (32 - pm_ybits);
-		*c = shadebright[getpalookup(mulscale24(krecipasm(D), globvis), globalshade)];
-		break;
-	}
-	}
-	*u = clamp28(uu);
-	*v = clamp28(vv);
-}
-
-static inline void plane_vertex(QV *q, long x, long y)
-{
-	int u, v, c;
+	long dx = x - pm_dax1;
+	long gx2 = globalx2 + globalx * dx, gy2 = globaly2 + globaly * dx;
+	long D = mulscale16(y, globalzd) + ((globalzx + globalz * dx) >> 6);
+	long rec;
 	PROF_COUNT(pc_pverts, 1);
-	plane_uv(x, y, &u, &v, &c);
-	q->x = SCR_X3D(x); q->y = y; q->u = u; q->v = v; q->c = c;
+	if (D == 0) D = 1;
+	rec = krecipasm(D >> 3);
+	q->x = sx; q->y = y;
+	q->u = uv_fin((long long)globalx1 + (((long long)(gx2 >> 10) * rec) << 3), pm_xbits, pm_xlim);
+	q->v = uv_fin((long long)globaly1 + (((long long)(gy2 >> 10) * rec) << 3), pm_ybits, pm_ylim);
+	q->c = shadebright[getpalookup(mulscale24(krecipasm(D), globvis), globalshade)];
+}
+
+/* Flat planes and floor sprites: a row's reciprocal (FLAT) / depth (FLOORSPRITE) and its brightness depend on y
+   only, and the per-column terms on x only, so a vertex is two multiplications. */
+static inline void plane_rowval(int y, long *rr, int *c)
+{
+	long i = y - globalhoriz + horizycent, r;
+	if (i < 0) i = 0;
+	if (i >= ydim * 4) i = ydim * 4 - 1;
+	if (pm_mode == PM_FLAT) {
+		r = horizlookup2[i];
+		*c = shadebright[getpalookup(mulscale16(r, globvis), globalshade)];
+	} else {
+		r = mulscale20(globalzd, horizlookup[i]);
+		*c = shadebright[getpalookup(mulscale28(klabs(r), globvis), globalshade)];
+	}
+	*rr = r;
+}
+
+static inline void plane_colterms(long x, long *ca, long *cb)
+{
+	if (pm_mode == PM_FLAT) { *ca = globaly1 + globalx1 * x; *cb = globalx2 + globaly2 * x; }
+	else { *ca = globalx2 * x + globalx1; *cb = globaly2 * x + globaly1; }
+}
+
+static inline void plane_vertex(QV *q, long sx, int y, long rr, int c, long ca, long cb)
+{
+	long long pu = (long long)rr * ca, pv = (long long)rr * cb;
+	PROF_COUNT(pc_pverts, 1);
+	if (pm_mode != PM_FLAT) { pu >>= 14; pv >>= 14; }
+	q->x = sx; q->y = y; q->c = c;
+	q->u = uv_fin(pu + (long long)globalxpanning, pm_xbits, pm_xlim);
+	q->v = uv_fin(pv + (long long)globalypanning, pm_ybits, pm_ylim);
 }
 
 /* emit one cell given its four corners (TL,TR,BL,BR already evaluated) */
@@ -705,31 +955,42 @@ static inline void plane_emit(const TexRef *ref, int have, u16 clut, const QV *q
 	else emit_flat(q, tileavg[globalpicnum], trans);
 }
 
-
 /* Adjacent strips share their edge column: the right-edge vertices of one strip are the left-edge
    vertices of the next when the strip ends because of the strip length limit or a smooth boundary.
-   Remember them (keyed by row) so plane_uv() runs once per shared vertex. */
-#define VC_MAX 40
-typedef struct { long x; int n; short y[VC_MAX]; QV v[VC_MAX]; } VertCache;
-static VertCache vc_a, vc_b;
-static VertCache *vc_prev = &vc_a, *vc_cur = &vc_b;
+   The rows of a strip (left, right vertex per row, ascending y) stay in plane_rows; the next strip finds its
+   left vertices there (same column, same y) so every shared vertex is evaluated once. */
+#define PLANE_ROWS (2 * NBANDS + 2)
+static QV plane_rows[2][PLANE_ROWS][2];
+static int plane_cuts[2 * NBANDS];        /* ascending band cut rows around the horizon */
+static long plane_cuts_hor = 0x7fffffff;  /* globalhoriz plane_cuts was built for */
 
-static inline void plane_vertex_left(QV *q, long x, long y)
+typedef struct {
+	long xa, xr, sxa, sxr;
+	long cal, cbl, car, cbr;      /* per-column terms (FLAT / FLOORSPRITE) */
+	QV (*prv)[2];                 /* rows of the previous strip when it ended at xa, else NULL */
+	int pn, ci;
+} PStrip;
+
+/* one row: left vertex at (xa, yl), right vertex at (xr, yr) */
+static inline void plane_row(PStrip *s, QV *l, QV *r, int yl, int yr)
 {
-	VertCache *c = vc_prev;
-	if (c->x == x) {
-		int i;
-		for (i = 0; i < c->n; i++)
-			if (c->y[i] == y) { *q = c->v[i]; return; }
+	const QV *hit = NULL;
+	long rr;
+	int c;
+	if (s->prv) {   /* previous right-edge rows and our left-edge rows both ascend */
+		while (s->ci < s->pn && s->prv[s->ci][1].y < yl) s->ci++;
+		if (s->ci < s->pn && s->prv[s->ci][1].y == yl) hit = &s->prv[s->ci][1];
 	}
-	plane_vertex(q, x, y);
-}
-
-static inline void plane_vertex_right(QV *q, long x, long y)
-{
-	VertCache *c = vc_cur;
-	plane_vertex(q, x, y);
-	if (c->n < VC_MAX) { c->y[c->n] = y; c->v[c->n] = *q; c->n++; }
+	if (pm_mode == PM_SLOPE) {
+		if (hit) *l = *hit; else plane_vertex_slope(l, s->xa, s->sxa, yl);
+		plane_vertex_slope(r, s->xr, s->sxr, yr);
+		return;
+	}
+	plane_rowval(yr, &rr, &c);
+	plane_vertex(r, s->sxr, yr, rr, c, s->car, s->cbr);
+	if (hit) { *l = *hit; return; }
+	if (yl != yr) plane_rowval(yl, &rr, &c);
+	plane_vertex(l, s->sxa, yl, rr, c, s->cal, s->cbl);
 }
 
 /* top[] inclusive, bot[] exclusive, both already clipped */
@@ -738,7 +999,11 @@ static void plane_spans(long x1, long x2, const short *top, const short *bot, in
 	long x, xa, xb, xr;
 	TexRef ref;
 	u16 clut;
-	int have;
+	int have, hint = 0;
+	QV (*cur)[2] = plane_rows[0], (*prv)[2] = plane_rows[1];
+	int pn = 0;
+	long px = -1;
+	PStrip s;
 
 	if (x1 < 0) x1 = 0;
 	if (x2 >= xdimen) x2 = xdimen - 1;
@@ -748,23 +1013,37 @@ static void plane_spans(long x1, long x2, const short *top, const short *bot, in
 	clut = clut_get(globalpal, !trans && pm_mode != PM_FLOORSPRITE);
 
 	PROF_COUNT(pc_pcols, x2 - x1 + 1);
-	vc_prev->x = -1; vc_cur->x = -1;
+	pm_xlim = 1 << (28 - pm_xbits); pm_ylim = 1 << (28 - pm_ybits);
+	if (plane_cuts_hor != globalhoriz) {
+		int i;
+		plane_cuts_hor = globalhoriz;
+		for (i = 0; i < NBANDS; i++) {
+			plane_cuts[NBANDS - 1 - i] = globalhoriz - bandcuts[i];
+			plane_cuts[NBANDS + i] = globalhoriz + bandcuts[i];
+		}
+	}
 	x = x1;
 	while (x <= x2) {
-		int topL, botL, topR, botR, yT, yB, i, c0, c1;
+		int topL, botL, topR, botR, yT, yB, nr;
 		if (top[x] >= bot[x]) { x++; continue; }
 		if (prim_3d_full()) { rend_dropped_3d++; return; }
 		xa = x; xb = x;
-		while (xb + 1 <= x2 && (xb + 1 - xa) < MAXSTRIP) {
-			long xn = xb + 1;
-			if (top[xn] >= bot[xn]) break;
-			if (xn - xa >= 2) {
-				if (klabs(top[xn] - 2 * top[xn - 1] + top[xn - 2]) > 1) break;
-				if (klabs(bot[xn] - 2 * bot[xn - 1] + bot[xn - 2]) > 1) break;
+		{	/* grow the strip while the top and bottom edges stay straight (second difference <= 1) */
+			long lim = xa + MAXSTRIP - 1;
+			if (lim > x2) lim = x2;
+			if (xb < lim && top[xb + 1] < bot[xb + 1]) {
+				int t0 = top[xa], b0 = bot[xa], t1 = top[xa + 1], b1 = bot[xa + 1];
+				xb++;
+				while (xb < lim) {
+					int t2 = top[xb + 1], b2 = bot[xb + 1], d;
+					if (t2 >= b2) break;
+					d = t2 - 2 * t1 + t0; if ((unsigned)(d + 1) > 2u) break;
+					d = b2 - 2 * b1 + b0; if ((unsigned)(d + 1) > 2u) break;
+					xb++; t0 = t1; t1 = t2; b0 = b1; b1 = b2;
+				}
 			}
-			xb = xn;
 		}
-		xb = strip_fit(top, bot, x2, xa, xb);
+		if (xb - xa >= 2) xb = strip_fit(top, bot, x2, xa, xb);
 		xr = xb + 1; PROF_COUNT(pc_pstrips, 1);
 		topL = top[xa]; botL = bot[xa];
 		if (xb + 1 <= x2 && top[xb + 1] < bot[xb + 1]) { topR = top[xb + 1]; botR = bot[xb + 1]; }
@@ -775,31 +1054,28 @@ static void plane_spans(long x1, long x2, const short *top, const short *bot, in
 		if (botR < topR) botR = topR;
 
 		yT = max(topL, topR); yB = min(botL, botR);
-		{
-			QV q[4];
-			int first = 1;
-			vc_cur->n = 0; vc_cur->x = xr;
-			plane_vertex_left(&q[0], xa, topL);
-			plane_vertex_right(&q[1], xr, topR);
-			if (yT < yB) {
-				/* band cuts strictly inside (yT, yB), ascending; the slanted top/bottom edges
-				   are kept intact by only cutting the interior band */
-				for (i = NBANDS - 1; i >= -NBANDS; i--) {
-					int cut = (i >= 0) ? globalhoriz - bandcuts[i] : globalhoriz + bandcuts[-i - 1];
-					if (cut <= yT || cut >= yB) continue;
-					plane_vertex_left(&q[2], xa, cut);
-					plane_vertex_right(&q[3], xr, cut);
-					plane_emit(&ref, have, clut, q, trans);
-					q[0] = q[2]; q[1] = q[3];
-					first = 0;
-				}
+		s.xa = xa; s.xr = xr; s.sxa = SCR_X3D(xa); s.sxr = SCR_X3D(xr);
+		s.prv = (px == xa) ? prv : NULL; s.pn = pn; s.ci = 0;
+		if (pm_mode != PM_SLOPE) { plane_colterms(xa, &s.cal, &s.cbl); plane_colterms(xr, &s.car, &s.cbr); }
+		plane_row(&s, &cur[0][0], &cur[0][1], topL, topR);
+		nr = 1;
+		if (yT < yB) {
+			/* band cuts strictly inside (yT, yB), ascending; the slanted top/bottom edges
+			   are kept intact by only cutting the interior band */
+			int k = hint;
+			while (k > 0 && plane_cuts[k - 1] > yT) k--;
+			while (k < 2 * NBANDS && plane_cuts[k] <= yT) k++;
+			hint = k;
+			for (; k < 2 * NBANDS && plane_cuts[k] < yB; k++) {
+				plane_row(&s, &cur[nr][0], &cur[nr][1], plane_cuts[k], plane_cuts[k]);
+				plane_emit(&ref, have, clut, &cur[nr - 1][0], trans);
+				nr++;
 			}
-			(void)first;
-			plane_vertex_left(&q[2], xa, botL);
-			plane_vertex_right(&q[3], xr, botR);
-			plane_emit(&ref, have, clut, q, trans);
 		}
-		{ VertCache *t = vc_prev; vc_prev = vc_cur; vc_cur = t; }
+		plane_row(&s, &cur[nr][0], &cur[nr][1], botL, botR);
+		plane_emit(&ref, have, clut, &cur[nr - 1][0], trans);
+		{ QV (*t)[2] = prv; prv = cur; cur = t; }
+		pn = nr + 1; px = xr;
 		x = xb + 1;
 	}
 }
@@ -894,15 +1170,17 @@ void ceilscan(long x1, long x2, long sectnum)
 	planesetup_flat(sec, 0);
 
 	for (x = x1; x <= x2; x++) {
-		int t = umost[x], b = min(uplc[x], dmost[x]);
+		int up = uplc[x], dm = dmost[x];
+		int t = umost[x], b = min(up, dm);
 		if (t < 0) t = 0;
 		if (b > ydimen) b = ydimen;
 		if (t < b) {   /* PS1: ceiling's bottom edge runs down into the wall rows drawn after it (see EDGE_EXT); stay above the horizon */
-			int e = uplc[x] + EDGE_EXT, h = max(b, globalhoriz);
-			if (e > dmost[x]) e = dmost[x];
+			/* every term below is >= b, so the original min-chain followed by "if (e > b)" is just this min */
+			int e = up + EDGE_EXT, h = max(b, globalhoriz);
+			if (e > dm) e = dm;
 			if (e > h) e = h;
 			if (e > ydimen) e = ydimen;
-			if (e > b) b = e;
+			b = e;
 		}
 		top[x] = t; bot[x] = b;
 	}
@@ -932,15 +1210,17 @@ void florscan(long x1, long x2, long sectnum)
 	planesetup_flat(sec, 1);
 
 	for (x = x1; x <= x2; x++) {
-		int t = max(dplc[x], umost[x]), b = dmost[x];
+		int dp = dplc[x], um = umost[x];
+		int t = max(dp, um), b = dmost[x];
 		if (t < 0) t = 0;
 		if (b > ydimen) b = ydimen;
 		if (t < b) {   /* PS1: floor's top edge runs up into the wall rows drawn after it (see EDGE_EXT); stay below the horizon */
-			int e = dplc[x] - EDGE_EXT, h = min(t, globalhoriz + 1);
-			if (e < umost[x]) e = umost[x];
+			/* every term below is <= t, so the original max-chain followed by "if (e < t)" is just this max */
+			int e = dp - EDGE_EXT, h = min(t, globalhoriz + 1);
+			if (e < um) e = um;
 			if (e < h) e = h;
 			if (e < 0) e = 0;
-			if (e < t) t = e;
+			t = e;
 		}
 		top[x] = t; bot[x] = b;
 	}
@@ -1079,18 +1359,34 @@ void grouscan(long dax1, long dax2, long sectnum, char dastat)
 	pm_ybits = picsiz[globalpicnum]>>4;
 	(void)l;
 
-	for (x = dax1; x <= dax2; x++) {
-		int t, b;
-		if (dastat == 0) { t = umost[x]; b = min(dmost[x],uplc[x]); }
-		else { t = max(umost[x],dplc[x]); b = dmost[x]; }
-		if (t < 0) t = 0;
-		if (b > ydimen) b = ydimen;
-		if (t < b) {   /* PS1: run past the wall boundary into the free rows (see EDGE_EXT) */
-			int e;
-			if (dastat == 0) { e = uplc[x] + EDGE_EXT; if (e > dmost[x]) e = dmost[x]; if (e > ydimen) e = ydimen; if (e > b) b = e; }
-			else { e = dplc[x] - EDGE_EXT; if (e < umost[x]) e = umost[x]; if (e < 0) e = 0; if (e < t) t = e; }
+	if (dastat == 0) {
+		for (x = dax1; x <= dax2; x++) {
+			int up = uplc[x], dm = dmost[x];
+			int t = umost[x], b = min(dm, up);
+			if (t < 0) t = 0;
+			if (b > ydimen) b = ydimen;
+			if (t < b) {   /* PS1: run past the wall boundary into the free rows (see EDGE_EXT); every term is >= b */
+				int e = up + EDGE_EXT;
+				if (e > dm) e = dm;
+				if (e > ydimen) e = ydimen;
+				b = e;
+			}
+			top[x] = t; bot[x] = b;
 		}
-		top[x] = t; bot[x] = b;
+	} else {
+		for (x = dax1; x <= dax2; x++) {
+			int dp = dplc[x], um = umost[x];
+			int t = max(um, dp), b = dmost[x];
+			if (t < 0) t = 0;
+			if (b > ydimen) b = ydimen;
+			if (t < b) {   /* PS1: run past the wall boundary into the free rows (see EDGE_EXT); every term is <= t */
+				int e = dp - EDGE_EXT;
+				if (e < um) e = um;
+				if (e < 0) e = 0;
+				t = e;
+			}
+			top[x] = t; bot[x] = b;
+		}
 	}
 	plane_spans(dax1, dax2, top, bot, 0);
 }

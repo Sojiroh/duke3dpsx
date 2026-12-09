@@ -30,11 +30,17 @@ static inline void *prim_alloc(int bytes)   /* NULL if the frame's primitive buf
 	prim_cur = p + bytes;
 	return p;
 }
+static inline void prim_chain(void *prim)   /* link a primitive whose tag word is already complete (addr = 0xffffff) */
+{
+	u32 a = (u32)prim;
+	*(u16 __attribute__((may_alias)) *)prim_tail = a;          /* tail->addr: low 24 bits of the tag word, no read-modify-write */
+	((u8 *)prim_tail)[2] = a >> 16;
+	prim_tail = (u32 *)prim;
+}
 static inline void prim_link(void *prim)    /* append to this frame's draw list */
 {
 	((P_TAG *)prim)->addr = 0xffffff;
-	((P_TAG *)prim_tail)->addr = (u32)prim;
-	prim_tail = (u32 *)prim;
+	prim_chain(prim);
 }
 void video_flip(void);              /* submit list, swap buffers (waits for GPU + vsync) */
 void video_wait_gpu(void);          /* wait until the GPU queue is empty */
