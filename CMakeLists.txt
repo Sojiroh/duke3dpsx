@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.21)
 project(
 	duke3d-ps1
 	LANGUAGES    C ASM
-	VERSION      0.1.0
+	VERSION      0.2.0
 	DESCRIPTION  "Duke Nukem 3D for the PlayStation"
 )
 
