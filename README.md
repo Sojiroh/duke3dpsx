@@ -86,10 +86,20 @@ Debug switches (set through `EXTRA_CFLAGS`):
 - `-DPS1_WARP=N`: skips the logo, title and menu and starts episode *E*, level *L* with
   `N = E*10 + L` (for example `-DPS1_WARP=11` starts E1L1 at skill 2).
 - Other debug-only switches: `-DPS1_PROF` (per-frame timing, engine section timers and texture-cache /
-  primitive-buffer statistics every 120 frames; the engine timers exist only under this flag),
+  primitive-buffer statistics every 120 frames, blocking 2D tile loads; the engine timers exist only under this
+  flag; it also compiles in the sampling profiler, see Testing: `-DPS1_NOSPROF=1` leaves it out,
+  `-DPS1_SPROF_PERIOD=<ticks>` sets its rate),
   `-DPRIM_RESERVE=<bytes>` (test the 2D primitive reserve), `-DPS1_HOLES`
   (clears the 3D view to white to expose uncovered pixels), `-DPS1_WARPX/Y/ANG/SECT` (start
-  position override, god mode), `-DPS1_SAVETEST=<seconds>` (memory card round-trip test).
+  position override, god mode), `-DPS1_SAVETEST=<seconds>` (memory card round-trip test),
+  `-DPS1_FREEZE=<tics>` (stops the world and the game clock that many tics after the level start: the same
+  frame is redrawn for ever, used by `tools/framecheck.py`), `-DPS1_TICBENCH=<tics>` (runs that many game tics
+  without drawing and prints their cost and a CRC of the game state), `-DPS1_TOUR=1` (level sweep, see
+  `tools/tour.py`), `-DPS1_TEXTRACE=<tile>` (texture cache events of one tile), `-DPS1_CDTEST=1` /
+  `-DPS1_CDCRC=1` / `-DPS1_NOSTREAM=1` (CD read self-test, per-read CRCs, loading without the stream mode),
+  `-DPS1_MATHTEST=1` (self-test of the fixed-point helpers in `pragmas.h`), `-DPS1_NOGTECLZ=1` (no GTE
+  leading-zero count), `-DPS1_PHTEST=1` (draws only the placeholder textures), `-DREND_COLS=160` (the 3D view
+  at 160 columns instead of 128).
 
 Flags and options are cached per build directory by CMake: `build.sh` passes `DUKE_GRP`,
 `DUKE_SF2`, `DUKE_VIEWER`, `EXTRA_CFLAGS` and `DUKE_PYTHON` only when the variable is set, so running
@@ -330,6 +340,8 @@ Actions:
 | `vram NAME` | Dump the whole VRAM as raw 16-bit pixels to `NAME.vram` in the output directory (no PNG) |
 | `pc N` | Print the CPU state (`EXCEPTION ... (sample)` lines) every vsync for N vsyncs |
 | `prof N` | Sample the PC over N vsyncs and print a PROFILE |
+| `profreset [PERIOD]` | Clear the sampling profiler's histogram (`-DPS1_PROF` builds); PERIOD sets the sample interval in dot-clock ticks (600..52000, default about 256 Hz) |
+| `profdump NAME` | Write the histogram to `NAME.sprof` in the output directory; `tools/sprof.py NAME.sprof --elf build-x/duke3d.elf` prints the functions by share of the busy time (`--func NAME` adds the hottest instructions and source lines) |
 | `quit` | Exit the emulator |
 
 Buttons: CROSS, CIRCLE, SQUARE, TRIANGLE, UP, DOWN, LEFT, RIGHT, L1, L2, R1, R2, START, SELECT.
@@ -340,15 +352,28 @@ frame counter prints `WATCHDOG`. Symbols and the watchdog address come from the 
 completes or after `quit`, 3 after a CPU exception (`crash.png`), 4 after the watchdog fired
 (`hang.png`) and 124 on `--timeout`.
 
-Boot to the 3D Realms screen takes about 1520 vsyncs in the emulator. The first CROSS skips
+Boot to the 3D Realms screen takes about 1010 vsyncs in the emulator. The first CROSS skips
 that screen, the second skips the title animation and shows the main menu (sequence above).
-Loading E1L1 takes about 2000 vsyncs.
+Loading E1L1 takes about 370 vsyncs from the moment the skill is chosen.
+
+Regression and measurement tools built on the harness:
+
+- `tools/framecheck.py --tag NAME [--ref OTHER] [--scenes a,b] [--flags=-DFOO=1]`: builds seven frozen scenes
+  (`-DPS1_FREEZE`), stores a screenshot and the per-frame timings of each under `fc-NAME/` and, with `--ref`,
+  reports the number of differing pixels and the change in renderer time. A pure optimisation must show 0
+  differing pixels.
+- `tools/sprof.py`: report for the sampling profiler (Timer 0 interrupt, a histogram of the interrupted PC with
+  32 bytes per bucket; `profreset` / `profdump` above).
+- `tools/tour.py`: sweep of all 30 levels with a `-DPS1_TOUR=1` build: the player is teleported through the
+  sectors of every map and turned through eight headings; crashes, hangs, primitive-buffer use, engine limits
+  and texture allocation failures are collected in `shots/tour_report.txt`.
 
 ## Technical notes
 
 - **Renderer**: walls, floors and sprites are drawn as textured GPU quads. Build's column
   rasteriser is not used. `rotatesprite` and the palette tint overlay are also GPU operations.
-  The 3D emitters stop 6 KB before the end of the primitive buffer so that the weapon, HUD, menus
+  The 3D emitters stop 6 KB before the end of the primitive buffer (72 KB per frame; the heaviest view found by
+  the level sweep uses 50 KB) so that the weapon, HUD, menus
   and the tint always fit; dropped 3D quads are counted (`PROF tex:` line under `-DPS1_PROF`).
   Non-power-of-2 tiles that repeat are split exactly at the texture period, so they tile seamlessly.
 - **Textures**: a VRAM tile cache (x 256..1023, 12 pages of 256x256) streams tiles from `DUKE.DAT`
@@ -367,10 +392,18 @@ Loading E1L1 takes about 2000 vsyncs.
   read: music is held in RAM for the whole song, each level's sound effects are precached from a
   contiguous per-level group (`SNDGRP`/`SNDMAP`, chosen from the CON actor scripts and the map's
   ambient sounds), and a sound that is not resident is loaded asynchronously and played when it
-  arrives (dropped if older than 40 vsyncs).
+  arrives (dropped if older than 40 vsyncs). A wall or floor whose tile is still streaming is drawn with a
+  quarter-resolution placeholder that stays in VRAM for the whole level (`PHGRP`, read with the level), never
+  as a flat colour. The status bar is only redrawn when it changes; a draw that had to be skipped because its
+  tile was not resident keeps the bar dirty until it has been drawn. The fonts, the menu cursor and the in-game
+  menu logo are locked in the cache, so opening the menu during a level reads nothing from the CD.
 - **Display**: the GPU runs in the 256-pixel-wide mode (framebuffers 256x240) so the texture cache gets
   the extra VRAM column; the game and engine still work in 320x240 logical coordinates, which the
-  renderer scales at primitive emission (`SCR_X`, `SCR_X3D`). The 3D view keeps its 160 columns.
+  renderer scales at primitive emission (`SCR_X`, `SCR_X3D`). The 3D view is computed at 128 columns
+  (`REND_COLS` in `src/engine/build.h`; `-DREND_COLS=160` gives the previous 160).
+- **Input**: the pad is sampled by the SDK at every vblank; the vblank handler records press edges and
+  `pad_poll()` reports every press as held until one complete frame has been drawn with it down, so a tap
+  shorter than a frame, or made during a blocking CD read in a menu, is not lost.
 - **Sound effects**: VOC files are converted to SPU-ADPCM at build time and played through
   the audiolib FX API on the SPU.
 - **Music**: a MIDI-style sequencer driven by the Timer 2 interrupt. Song blocks are streamed
@@ -380,7 +413,11 @@ Loading E1L1 takes about 2000 vsyncs.
   than 28 samples (no zero gap), and their first block is encoded so it does not depend on the
   samples before it, so the loop point does not click.
 - **CD access**: all CD commands are issued from the main thread, while the drive is idle
-  (`pak.c`: no asynchronous read in flight and the `CdlPause` that ends a read completed). The
+  (`pak.c`: no asynchronous read in flight and the `CdlPause` that ends a read completed). While a loading
+  screen is up the drive stays in read mode between consecutive reads (`pak_stream_begin()` /
+  `pak_stream_end()`: sectors that follow the previous read come out of a ring borrowed from the idle
+  primitive buffer instead of costing a new seek and spin-up), the level preload issues its reads in disc
+  order, and `DUKE.DAT` is laid out in the order a level load reads it. The
   only command sent from interrupt context is that `CdlPause`, by the SDK's sector callback; the
   completion callbacks of `pak.c` only set flags. `src/ps1/cdrom.c` is PSn00bSDK v0.24's `libpsxcd`
   `common.c` with one change: `CdCommandF()` writes the command parameters and the command byte
@@ -407,8 +444,8 @@ Loading E1L1 takes about 2000 vsyncs.
   many seconds in game, perturbs the state, saves again (safe replace), perturbs again, loads and
   prints state checksums (`SAVETEST ...` lines); `-DPS1_SAVETEST_LOADONLY=1` only loads slot 0;
   `-DPS1_SAVETEST_KEEPOLD=1` skips erasing the old copy (simulates an interrupted save).
-- **Loading screen** (`src/game/loadscreen.c`): the boot (~1400 vsyncs after the screen comes up, 70%
-  of it compiling the CON files), the level loads, loading a saved game and saving show the game's
+- **Loading screen** (`src/game/loadscreen.c`): the boot (about 450 vsyncs after the screen comes up),
+  the level loads, loading a saved game and saving show the game's
   own big red `menutext()` letters (on black, or on the `LOADSCREEN` art for levels) and a progress
   bar drawn with flat palette colours (`rend_fillrect()`). The bar is a list of stages
   (`loadscreen_stage(end_pct, expected_bytes)`), each ending at a percentage proportional to its
@@ -425,10 +462,12 @@ Loading E1L1 takes about 2000 vsyncs.
   `CdSearchFile`) and the stack share the space above `.bss`. The `ramcheck` CMake target (run by
   `build.sh`, `build.ps1` and `build.cmd`) enforces that the end of
   `.bss` (`_end`) stays at or below 0x801F8000, keeping 32 KB for them (it prints
-  `RAM: _end=..., stack reserve N KB`; the current build leaves about 56 KB).
-- **Performance**: the 3D view runs Build's column visibility at half horizontal resolution
-  (160 columns, `REND_XSHIFT` in `render.c`) and emits merged multi-column quads; E1L1 runs at
-  about 20–30 fps in PCSX-Redux.
+  `RAM: _end=..., stack reserve N KB`; the current build leaves about 79 KB, a `-DPS1_PROF` build with the
+  sampling profiler 37 KB).
+- **Performance**: the 3D view runs Build's column visibility at 128 columns (`REND_COLS`) and emits merged
+  multi-column quads; the engine sources are built with `-O3`, the game logic with `-Os` (see Building).
+  Measured on the frozen scenes of `tools/framecheck.py` the renderer takes 2.3 vsyncs for the E1L1 start
+  view and 5.4 for the heaviest sampled view (E2L9); E1L1 runs at about 20–30 fps in PCSX-Redux.
 - **Character type**: plain `char` is unsigned, as in the Watcom-built original. The build
   applies `-funsigned-char` to the game sources.
 
@@ -445,11 +484,12 @@ Known limitations:
   demos or RTS remote sounds.
 - Wall textures fall back to half-resolution copies under VRAM pressure; world sprites are always
   half resolution (blocky at point-blank range).
-- Boot to the logo takes ~13 s and a level load ~9 s at 2x CD speed (loading screens with progress
+- Power-on to the logo takes about 17 s in PCSX-Redux (the loading screen is up for the last 8 s) and a level
+  load about 6 s (loading screens with progress
   bars); saving takes several seconds (BIOS card routines; music pauses meanwhile).
 - Music is played by an SPU sequencer, not a General MIDI wavetable. The instrument samples come from
   the built-in synthesised bank unless a SoundFont is given explicitly (`DUKE_SF2`, see Building; the
   SoundFont's samples are then stored in `DUKE.DAT`). Following audiolib's EMIDI handling for a General
   MIDI device, tracks designated for other sound cards (CC110/CC111 track designation) are not played;
   `mkmusic.py` lists the dropped tracks per song when `DUKE.DAT` is built.
-- The 3D column engine runs at 160 columns (`REND_XSHIFT=1`) for speed.
+- The 3D column engine runs at 128 columns (`REND_COLS`) for speed; `-DREND_COLS=160` restores 160.
