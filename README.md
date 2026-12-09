@@ -95,14 +95,15 @@ Debug switches (set through `EXTRA_CFLAGS`):
   `-DPS1_FREEZE=<tics>` (stops the world and the game clock that many tics after the level start: the same
   frame is redrawn for ever, used by `tools/framecheck.py`), `-DPS1_TICBENCH=<tics>` (runs that many game tics
   without drawing and prints their cost and a CRC of the game state), `-DPS1_TOUR=1` (level sweep, see
-  `tools/tour.py`), `-DPS1_TEXTRACE=<tile>` (texture cache events of one tile), `-DPS1_CDTEST=1` /
-  `-DPS1_CDCRC=1` / `-DPS1_NOSTREAM=1` (CD read self-test, per-read CRCs, loading without the stream mode),
+  `tools/tour.py`), `-DPS1_TEXTRACE=<tile>` (texture cache events of one tile), and with `-DPS1_PROF`:
+  `-DPS1_CDTEST=1` (CD self-test: the same sectors read with and without the stream mode must match),
+  `-DPS1_CDCRC=1` (CRC of every synchronous read), `-DPS1_NOSTREAM=1` (loading without the stream mode);
   `-DPS1_MATHTEST=1` (self-test of the fixed-point helpers in `pragmas.h`), `-DPS1_NOGTECLZ=1` (no GTE
-  leading-zero count), `-DPS1_PHTEST=1` (draws only the placeholder textures), `-DREND_COLS=160` (the 3D view
-  at 160 columns instead of 128).
+  leading-zero count), `-DPS1_PHTEST=1` (a tile that has a placeholder never loads its real texture),
+  `-DREND_COLS=160` (the 3D view at 160 columns instead of 128).
 
-Flags and options are cached per build directory by CMake: `build.sh` passes `DUKE_GRP`,
-`DUKE_SF2`, `DUKE_VIEWER`, `EXTRA_CFLAGS` and `DUKE_PYTHON` only when the variable is set, so running
+Flags and options are cached per build directory by CMake: `build.sh` passes the variables of the table
+above only when they are set, so running
 `./build.sh` again in a configured directory keeps them (`EXTRA_CFLAGS=""` clears the flags).
 Use a separate `BUILD_DIR` for each flag set:
 

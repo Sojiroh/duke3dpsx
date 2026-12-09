@@ -8,7 +8,8 @@ per-frame timings without noise (the PROF lines of a frozen scene repeat exactly
 
   python3 tools/framecheck.py --tag base            # build + run every scene, store results under fc-base/
   python3 tools/framecheck.py --tag new --ref base  # same, then compare screenshots and timings with fc-base/
-  options: --scenes start,corridor   --jobs 2   --flags "-DFOO=1" (extra compiler flags for this tag)
+  options: --scenes start,corridor   --jobs 2   --flags=-DFOO=1 (extra compiler flags for this tag; with "=",
+  argparse rejects a separate value that starts with "-")
 
 Results: fc-<tag>/<scene>.png, fc-<tag>/<scene>.txt (the PROF lines of the last frozen window) and a table on
 stdout: rooms / drawrooms / drawmasks / drawalls / wallspans / planespans hblank ticks per frame (262 = one
