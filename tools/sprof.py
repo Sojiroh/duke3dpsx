@@ -11,10 +11,11 @@ runs to the next one); a bucket that straddles two functions is split in proport
             executable's text); "%busy" = share of the non-idle samples; "cum" = cumulative %busy.
   idle      = the vblank wait (VSync, _default_vsync_halt) and `other` (BIOS).  The CPU is waiting for the next
             frame there, so %busy is the share of the work the game actually does.
---func NAME: the hottest 32-byte buckets of that function (default 12; --buckets N) with the disassembly and
+--func NAME: the hottest buckets of that function (default 12; --buckets N; a bucket is 2**shift bytes of text, 32
+in current builds) with the disassembly and
 source lines (addr2line -i; needs a -g build: EXTRA_CFLAGS="-DPS1_PROF=1 -g"; -g does not change the code
 generated), followed by the hottest source lines (a bucket's samples are spread evenly over its instructions: the
-sampler only knows the bucket, so a line is accurate to ~8 instructions).
+sampler only knows the bucket, so a line is accurate to one bucket, ~8 instructions).
 --sum REGEX: adds the total of all functions whose name matches REGEX (e.g. a call tree's members).
 Needs mipsel-none-elf-nm/objdump/addr2line (tools/gcc/bin, tools/sdk/.../bin or PATH).
 """
@@ -166,7 +167,7 @@ def func_detail(prof, funcs, elf, name, nbuckets):
                 inl = ls[0] if len(ls) > 2 else ""
                 return loc + ((" (inlined %s)" % inl) if inl else "")
             return ""
-        print("hottest %d of %d buckets (32-byte buckets, %% = of this function):" % (min(nbuckets, len(bl)), len(bl)))
+        print("hottest %d of %d buckets (%d-byte buckets, %% = of this function):" % (min(nbuckets, len(bl)), len(bl), bsz))
         for cnt, a, raw in bl[:nbuckets]:
             lo, hi = max(a, start), min(a + bsz, end)
             print("--- 0x%08x  %.0f samples  %.1f%%" % (a, cnt, 100.0 * cnt / c if c else 0))

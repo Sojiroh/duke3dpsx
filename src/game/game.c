@@ -1296,17 +1296,19 @@ static void coolgaugetext1(short snum);
 /* PS1: the status bar is only redrawn when something on it changes (the frame buffers keep it).  A draw whose tile is
    not resident is skipped (in-game 2D never blocks on the CD), so a bar or icon that was missing on its "dirty" frame
    stayed missing: the stale frame buffer showed through (loading screen art under the digits) until the next change.
-   Any skipped draw keeps the whole bar dirty; the bar's own tile counts as used while it is on screen, so the cache
-   does not evict it from under the display. */
+   Any skipped draw keeps the whole bar dirty; the bar's own tile counts as used while it is on screen (refreshed one
+   frame in eight: the lookup of its second piece scans the slot table), so the cache does not evict it from under the
+   display. */
 void coolgaugetext(short snum)
 {
     extern int rend_2d_skips;
     extern void tex_touch(int picnum);
+    static unsigned char touch;
     int skips = rend_2d_skips;
 
     coolgaugetext1(snum);
     if(rend_2d_skips != skips) pus = 1;
-    else if(ud.screen_size >= 8) tex_touch(BOTTOMSTATUSBAR);
+    else if(ud.screen_size >= 8 && (++touch&7) == 0) tex_touch(BOTTOMSTATUSBAR);
 }
 
 static void coolgaugetext1(short snum)

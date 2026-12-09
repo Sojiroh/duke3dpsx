@@ -2,8 +2,9 @@
 """Level sweep ("tour") of the PS1 port: runs a -DPS1_TOUR=1 build in the PCSX-Redux harness, collects the TOUR/PROF
 lines, detects crashes and hangs and writes shots/tour_report.txt.  Builds nothing.
 
-Build (own build dir; add -DPS1_TOUR_ONLY=n for a single level, n = 1..30):
-  BUILD_DIR=build-tour EXTRA_CFLAGS="-DPS1_PROF=1 -DPS1_TOUR=1 -DPS1_NOAUDIO=1" ./build.sh iso
+Build (own build dir; add -DPS1_TOUR_ONLY=n for a single level, n = 1..30; -DPS1_NOSPROF=1 keeps the 72 KB primitive
+buffers of the release build, see src/ps1/video.c, and the sweep does not use the sampler):
+  BUILD_DIR=build-tour EXTRA_CFLAGS="-DPS1_PROF=1 -DPS1_NOSPROF=1 -DPS1_TOUR=1 -DPS1_NOAUDIO=1" ./build.sh iso
 Run:
   python3 tools/tour.py --build-dir build-tour                  # all 30 levels, resumes past crashes/hangs
   python3 tools/tour.py --build-dir build-tour --first 12 --last 14

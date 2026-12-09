@@ -15,7 +15,9 @@
    COP0 EPC is not used: another callback that ran earlier in the same _global_isr pass may have made a
    syscall (EnterCriticalSection) and overwritten it.
    Samples go into hist[(pc - text_base) >> 5]; text_base = __text_start, the range ends at __CTOR_LIST__
-   (the linker script puts .rodata, which holds no code, between the two). */
+   (the linker script puts .rodata, which holds no code, between the two).  The 40 KB histogram is paid for by
+   smaller primitive buffers in these builds (video.c): 64 B buckets halved it, but then the tiny vblank idle loop
+   shared its bucket with a neighbour and a quarter of the idle samples were reported as busy. */
 #define SPROF_SHIFT   5
 #define SPROF_BUCKETS 20480   /* 640 KB of text/rodata at 32 B per bucket */
 #ifndef PS1_SPROF_PERIOD
