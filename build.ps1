@@ -4,7 +4,7 @@ Configure + build the PS1 executable and CD image (PowerShell twin of build.sh).
 
 .DESCRIPTION
 Usage:  .\build.ps1 [iso|clean] [-BuildDir d] [-Grp f] [-Sf2 f] [-Viewer ON] [-ExtraCFlags "-DFOO=1"]
-                    [-GameOpt -Os] [-GameKeep "actors;player"] [-Python python.exe]
+                    [-GameOpt -Os] [-GameKeep "actors;player"] [-EngineOpt -O3] [-Python python.exe]
 (from cmd.exe: build.cmd [iso|clean] ...; Windows PowerShell 5.1 and PowerShell 7 both work. If build.cmd, i.e.
  PowerShell's -File mode, reports that a parameter named like a compiler flag cannot be found, attach the value
  with a colon: build.cmd iso -ExtraCFlags:"-DPS1_NOAUDIO=1", or use the environment variable instead.)
@@ -25,9 +25,10 @@ build directory keeps its cached values.
   -ExtraCFlags   env EXTRA_CFLAGS     extra compiler flags, e.g. "-DPS1_NOAUDIO=1" (quote values that start with "-")
   -GameOpt       env DUKE_GAME_OPT    optimisation flag for src/game/*.c (CMake default -Os; '' = the SDK's -O2)
   -GameKeep      env DUKE_GAME_KEEP   game sources (base names) that keep the SDK -O2 (default "actors")
+  -EngineOpt     env DUKE_ENGINE_OPT  optimisation flags for src/engine/*.c (CMake default -O3; '' = the SDK's -O2)
   -Python        env DUKE_PYTHON      Python 3 interpreter for tools/mkdata.py (default: found by CMake)
 
-A parameter given as an explicit empty string (-ExtraCFlags '', -Sf2 '', -GameOpt '', -GameKeep '') is passed
+A parameter given as an explicit empty string (-ExtraCFlags '', -Sf2 '', -GameOpt '', -GameKeep '', -EngineOpt '') is passed
 to CMake as an empty value, which clears the cached value of that build directory. Environment variables cannot
 do that in PowerShell (setting one to "" deletes it); build.sh treats a set-but-empty variable the same way.
 Empty -Grp / -Viewer / -Python are ignored, as in build.sh.
@@ -47,6 +48,7 @@ param(
     [string]$ExtraCFlags,
     [string]$GameOpt,
     [string]$GameKeep,
+    [string]$EngineOpt,
     [string]$Python
 )
 
@@ -138,6 +140,7 @@ $settings = @(
     @('Python3_EXECUTABLE', 'Python',  'DUKE_PYTHON',    $false),
     @('DUKE_GAME_OPT',  'GameOpt',     'DUKE_GAME_OPT',  $true),
     @('DUKE_GAME_KEEP', 'GameKeep',    'DUKE_GAME_KEEP', $true),
+    @('DUKE_ENGINE_OPT', 'EngineOpt',  'DUKE_ENGINE_OPT', $true),
     @('EXTRA_CFLAGS',   'ExtraCFlags', 'EXTRA_CFLAGS',   $true)
 )
 foreach ($s in $settings) {

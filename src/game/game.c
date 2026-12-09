@@ -387,6 +387,9 @@ void gamenumber(long x,long y,long n,char s)
 #ifdef PS1_FREEZE
 int ps1_frozen;   /* PS1 debug: world + clock stopped (see the main loop); the vblank handler tests it */
 #endif
+#ifdef PS1_TICBENCH
+int ps1_ticbench_on;   /* PS1 debug: the headless tic bench drives the game clock (see the main loop); the vblank handler tests it */
+#endif
 
 char recbuf[80];
 void allowtimetocorrecterrorswhenquitting(void)
@@ -1288,7 +1291,25 @@ extern int pal_get_tint(int *r, int *g, int *b);
 static long sbar_uprev;
 static int sbar_tintdirty;
 
+static void coolgaugetext1(short snum);
+
+/* PS1: the status bar is only redrawn when something on it changes (the frame buffers keep it).  A draw whose tile is
+   not resident is skipped (in-game 2D never blocks on the CD), so a bar or icon that was missing on its "dirty" frame
+   stayed missing: the stale frame buffer showed through (loading screen art under the digits) until the next change.
+   Any skipped draw keeps the whole bar dirty; the bar's own tile counts as used while it is on screen, so the cache
+   does not evict it from under the display. */
 void coolgaugetext(short snum)
+{
+    extern int rend_2d_skips;
+    extern void tex_touch(int picnum);
+    int skips = rend_2d_skips;
+
+    coolgaugetext1(snum);
+    if(rend_2d_skips != skips) pus = 1;
+    else if(ud.screen_size >= 8) tex_touch(BOTTOMSTATUSBAR);
+}
+
+static void coolgaugetext1(short snum)
 {
     struct player_struct *p;
     long i, j, o, ss, u;
@@ -6623,6 +6644,57 @@ int duke_main(void)
         ps1_poll_input();
         audio_update();
         PFS_LAP(3);
+
+#ifdef PS1_TICBENCH
+        /* PS1 debug: -DPS1_TICBENCH=<n> runs n game tics headless (no input, no drawing), sums the hblank ticks the
+           moveloop() calls took and prints them with a CRC of the game state; then idles for the harness to quit.
+           The vblank clock is stopped and the clocks / queued inputs are reset when the bench starts, so every
+           moveloop() runs exactly one tic and two builds reach the same state however long their tics take. */
+        if( ps[myconnectindex].gm&MODE_GAME )
+        {
+            static long tb_ticks;
+            static char tb_on, tb_done;
+            extern int ps1_ticbench_on;
+            if( !tb_on )
+            {
+                tb_on = 1;
+                ps1_ticbench_on = 1;
+                totalclock = ototalclock = 0;
+                movefifoplc = fakemovefifoplc = movefifoend[myconnectindex];
+            }
+            if( !tb_done )
+            {
+                unsigned t0 = prof_now();
+                long tb_n;
+                totalclock = ototalclock+TICSPERFRAME;
+                moveloop();
+                tb_ticks += (prof_now()-t0)&0xffff;
+                tb_n = ps[myconnectindex].player_par;
+                if( tb_n >= PS1_TICBENCH )
+                {
+                    tb_done = 1;
+                    unsigned long c = 0xffffffffUL;
+                    int k, m;
+                    const unsigned char *q;
+                    static const struct { const void *p; long n; } rg[] = {
+                        {sprite,sizeof(sprite)},{sector,sizeof(sector)},{wall,sizeof(wall)},{hittype,sizeof(hittype)},
+                        {&ps[0],sizeof(ps[0])},{&randomseed,sizeof(randomseed)},
+                        {headspritesect,sizeof(headspritesect)},{headspritestat,sizeof(headspritestat)},
+                        {nextspritesect,sizeof(nextspritesect)},{nextspritestat,sizeof(nextspritestat)} };
+                    for(k=0;k<(int)(sizeof(rg)/sizeof(rg[0]));k++)
+                        for(q=(const unsigned char *)rg[k].p,m=0;m<rg[k].n;m++)
+                        {
+                            int b;
+                            c ^= q[m];
+                            for(b=0;b<8;b++) c = (c>>1) ^ (0xEDB88320UL & -(c&1));
+                        }
+                    dbg("TICBENCH tics=%ld ticks=%ld crc=%08lX\n",tb_n,tb_ticks,~c);
+                }
+            }
+            ps1_inframe = 0;
+            continue;
+        }
+#endif
 
 #ifdef PS1_FREEZE
         /* PS1 debug: -DPS1_FREEZE=<tics> stops the world and the game clock that many game tics after the level

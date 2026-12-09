@@ -45,6 +45,7 @@ Prepared for public release: 03/21/2003 - Charlie Wiederhold, 3D Realms
 #define LOUDESTVOLUME 150
 
 long backflag,numenvsnds;
+static long soundsplaying;   /* PS1: sum of Sound[].num, lets pan3dsound() skip its scan */
 
 /* PS1: per-sound sample descriptors (Sound[num].ptr points here) */
 static fx_sample sfxdesc[NUM_SOUNDS];
@@ -579,6 +580,7 @@ int xyzsound(short num,short i,long x,long y,long z)
         SoundOwner[num][Sound[num].num].i = i;
         SoundOwner[num][Sound[num].num].voice = voice;
         Sound[num].num++;
+        soundsplaying++;
     }
     else Sound[num].lock--;
     return (voice);
@@ -671,8 +673,12 @@ void pan3dsound(void)
 {
     long sndist, sx, sy, sz, cx, cy, cz;
     short sndang,ca,j,k,i,cs;
+    long left;
 
     numenvsnds = 0;
+
+    if(soundsplaying <= 0) return;   /* PS1: nothing is playing: skip the scan of all NUM_SOUNDS slots */
+    left = soundsplaying;
 
     if(ud.camerasprite == -1)
     {
@@ -691,7 +697,7 @@ void pan3dsound(void)
         ca = sprite[ud.camerasprite].ang;
     }
 
-    for(j=0;j<NUM_SOUNDS;j++) for(k=0;k<Sound[j].num;k++)
+    for(j=0;j<NUM_SOUNDS && left > 0;j++) for(left-=Sound[j].num,k=0;k<Sound[j].num;k++)
     {
         i = SoundOwner[j][k].i;
 
@@ -779,6 +785,7 @@ void TestCallBack(long num)
             }
 
             Sound[num].num--;
+            soundsplaying--;
             SoundOwner[num][tempk-1].i = -1;
         }
 

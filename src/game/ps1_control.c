@@ -145,7 +145,7 @@ void ps1_poll_input(void)
             }
             repeat_next[i] = totalclock + REPEAT_DELAY;
         }
-        else if( (pad.btn&k->mask) && k->repeat && !game && totalclock >= repeat_next[i] )
+        else if( (pad.raw&k->mask) && k->repeat && !game && totalclock >= repeat_next[i] )   /* raw: a stretched tap must not auto-repeat */
         {
             repeat_next[i] = totalclock + REPEAT_RATE;
             KB_KeyDown[k->sc] = 1;

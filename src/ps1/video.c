@@ -2,7 +2,9 @@
 #include <stdlib.h>
 #include "psx.h"
 
-#define PRIMBUF_SIZE (56 * 1024)
+/* PS1: 72 KB per buffer: the level sweep (tools/tour.py) found views that filled 56 KB and dropped 3D quads
+   (E2L3 102, E3L3 57, E3L11 46, E2L9 14) */
+#define PRIMBUF_SIZE (72 * 1024)
 
 static DISPENV disp[2];
 static DRAWENV draw[2];
@@ -22,12 +24,15 @@ volatile long totalclock;
 static void vsync_cb(void)
 {
 	vsyncs++;
-#ifdef PS1_FREEZE
+#if defined(PS1_FREEZE)
 	{ extern int ps1_frozen; if (!ps1_frozen) totalclock += 2; }   /* debug: frozen world, see game.c */
+#elif defined(PS1_TICBENCH)
+	{ extern int ps1_ticbench_on; if (!ps1_ticbench_on) totalclock += 2; }   /* debug: the bench drives the clock, see game.c */
 #else
 	totalclock += 2; /* 59.94 Hz * 2 ~= Build's 120 Hz TICRATE */
 #endif
 	pak_tick();      /* async CD read watchdog (pak.c) */
+	pad_latch();     /* button presses between two pad_poll() calls (pad.c) */
 }
 
 static u32 *overlay_tail;   /* list tail just before the frame's full-screen tint overlay (NULL = none marked) */

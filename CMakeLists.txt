@@ -63,10 +63,12 @@ target_include_directories(duke3d PRIVATE
 	${PROJECT_SOURCE_DIR}/src/game
 	${DATA_DIR}
 )
+# -mno-check-zero-division: no "break 7" trap sequence after every division (a division by zero returns the R3000's
+# undefined quotient instead of stopping in the exception handler); -3 KB of text, renderer -0.3%.
 target_compile_options(duke3d PRIVATE
 	-Wall -Wno-unused-variable -Wno-unused-but-set-variable -Wno-parentheses
 	-Wno-missing-braces -Wno-char-subscripts -Wno-implicit-fallthrough
-	-fno-strict-aliasing
+	-fno-strict-aliasing -mno-check-zero-division
 )
 # Watcom treats plain char as unsigned and the Build/Duke sources rely on it; the SDK
 # appends -fsigned-char to target options, so apply ours at source level (comes last).
@@ -84,6 +86,14 @@ if(DUKE_GAME_OPT)
 		list(FILTER GAME_OPT_SRC EXCLUDE REGEX "/${_k}\\.c$")
 	endforeach()
 	set_property(SOURCE ${GAME_OPT_SRC} APPEND PROPERTY COMPILE_OPTIONS ${DUKE_GAME_OPT})
+endif()
+# PS1: optimisation flags of the engine sources (src/engine/*.c: renderer, visibility, texture cache), appended
+# after the SDK's -O2.  -O3: renderer -1..-2.6% on the frozen scenes (tools/framecheck.py, pixel-identical) for
+# +16 KB of text.  Override from build.sh with DUKE_ENGINE_OPT ("" = the SDK's -O2).
+set(DUKE_ENGINE_OPT "-O3" CACHE STRING "Optimisation flags for src/engine/*.c (empty = SDK default, -O2)")
+if(DUKE_ENGINE_OPT)
+	separate_arguments(_eopt UNIX_COMMAND "${DUKE_ENGINE_OPT}")
+	set_property(SOURCE ${ENGINE_SRC} APPEND PROPERTY COMPILE_OPTIONS ${_eopt})
 endif()
 target_compile_definitions(duke3d PRIVATE PS1=1)
 set(EXTRA_CFLAGS "" CACHE STRING "Extra compiler flags (debug switches)")

@@ -63,13 +63,16 @@ extern int tex_vram_pct(void);
 extern void sound_preload_group(void);
 
 /* PS1: the font tiles used by every text screen and the HUD stay resident (locked) so that the first
-   text never stalls on one CD read per glyph. */
+   text never stalls on one CD read per glyph; so do the menu cursor frames and the in-game menu logo (opening
+   the menu during a level cost nine blocking CD reads, ~40 vsyncs, each time they had been evicted). */
 void cachefonts(void)
 {
     tex_preload_range(DIGITALNUM,DIGITALNUM+10,1);
     tex_preload_range(SMALLFNTCURSOR,ENDALPHANUM,1);
     tex_preload_range(BIGALPHANUM,BIGAPPOS,1);
     tex_preload_range(MINIFONT,MINIFONT+63,1);
+    tex_preload_range(SPINNINGNUKEICON,SPINNINGNUKEICON+6,1);
+    tex_preload_range(INGAMEDUKETHREEDEE,INGAMEDUKETHREEDEE,1);
     dbg("cachefonts: vram %d%%\n", tex_vram_pct());
 }
 
@@ -1401,7 +1404,9 @@ void enterlevel(char g)
      palto(0,0,0,0);
      vscrn();
      clearview(0L);
-     drawbackground();
+     /* PS1: no drawbackground() here: there are no persistent video pages (displayrooms() redraws the border every
+        frame when the view is smaller than the screen), and the call cost a blocking 12-vsync CD load of the
+        128x128 border tile at the end of every level load */
 
      clearbufbyte(playerquitflag,MAXPLAYERS,0x01010101);
      ps[myconnectindex].over_shoulder_on = 0;

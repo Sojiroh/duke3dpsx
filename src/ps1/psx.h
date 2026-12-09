@@ -91,14 +91,16 @@ void music_resume(void);
 
 /* ---- pad.c ---- */
 typedef struct {
-	u16 btn;        /* PAD_* bits, 1 = pressed */
+	u16 btn;        /* PAD_* bits, 1 = pressed (a press stays set until one complete frame has seen it: pad.c) */
 	u16 pressed;    /* newly pressed this poll */
 	u16 released;
+	u16 raw;        /* the buttons as the controller reports them right now */
 	u8 analog;      /* 1 = analog sticks valid */
 	s8 lx, ly, rx, ry; /* -128..127, 0 = centred, deadzone applied */
 } PadState;
 void pad_init(void);
 void pad_poll(void);
+void pad_latch(void);   /* vblank handler: records press edges between polls */
 extern PadState pad;
 
 /* ---- timer ---- */

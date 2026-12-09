@@ -33,7 +33,7 @@ import emu  # noqa: E402  (harness: Lua script generator, PCSX-Redux lookup, sym
 
 ROOT = emu.ROOT
 NLEVELS = 30
-LIMITS = {"spr": 2048, "sort": 512, "scans": 1024, "prim": 57344}
+LIMITS = {"spr": 2048, "sort": 512, "scans": 1024, "prim": 73728}   # prim = PRIMBUF_SIZE (src/ps1/video.c)
 
 
 def label(n):

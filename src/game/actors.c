@@ -886,6 +886,20 @@ void ms(short i)
     }
 }
 
+/* PS1: 1 when (x,y) is inside sector sn or one of its neighbours (a cheap yes; 0 means "unknown") */
+static int pointinmap(long x, long y, short sn)
+{
+    walltype *wal;
+    long j;
+
+    if( sn < 0 || sn >= numsectors ) return 0;
+    if( inside(x,y,sn) == 1 ) return 1;
+    wal = &wall[sector[sn].wallptr];
+    for(j=sector[sn].wallnum;j>0;j--,wal++)
+        if( wal->nextsector >= 0 && inside(x,y,wal->nextsector) == 1 ) return 1;
+    return 0;
+}
+
 void movefta(void)
 {
     long x, px, py, sx, sy;
@@ -913,20 +927,20 @@ void movefta(void)
                     {
                         px = ps[p].oposx+64-(TRAND&127);
                         py = ps[p].oposy+64-(TRAND&127);
-                        updatesector(px,py,&psect);
-                        if(psect == -1)
+                        /* PS1: only "is the point inside any sector" is used (updatesector never fails if one
+                           contains it, and the second call with the same point gave the same answer): try the
+                           player's sector and its neighbours before the all-sector search */
+                        if( !pointinmap(px,py,ps[p].cursectnum) )
                         {
-                            i = nexti;
-                            continue;
+                            updatesector(px,py,&psect);
+                            if(psect == -1)
+                            {
+                                i = nexti;
+                                continue;
+                            }
                         }
                         sx = s->x+64-(TRAND&127);
                         sy = s->y+64-(TRAND&127);
-                        updatesector(px,py,&ssect);
-                        if(ssect == -1)
-                        {
-                            i = nexti;
-                            continue;
-                        }
                         j = cansee(sx,sy,s->z-(TRAND%(52<<8)),s->sectnum,px,py,ps[p].oposz-(TRAND%(32<<8)),ps[p].cursectnum);
                     }
                     else
@@ -1496,8 +1510,10 @@ void movefallers(void)
 
 void movestandables(void)
 {
-    short i, j, k, m, nexti, nextj, nextk, p, q, sect;
-    long l, x, *t, x1, y1;
+    /* PS1: p and l are read before they are assigned on some paths (crane grunt, SIDEBOLT1 flicker): the original
+       used whatever the register held, so the game state depended on the code generation (-DPS1_TICBENCH CRC) */
+    short i, j, k, m, nexti, nextj, nextk, p = 0, q, sect;
+    long l = 0, x, *t, x1, y1;
     spritetype *s;
 
     i = headspritestat[6];
@@ -4907,6 +4923,7 @@ void moveexplosions(void)  // STATNUM 5
     }
 }
 
+static char sinwave_seen;
 void moveeffectors(void)   //STATNUM 3
 {
     long q, l, m, x, st, j, *t;
@@ -4916,6 +4933,7 @@ void moveeffectors(void)   //STATNUM 3
     walltype *wal;
 
     fricxv = fricyv = 0;
+    sinwave_seen = 0;
 
     i = headspritestat[3];
     while(i >= 0)
@@ -6836,6 +6854,7 @@ void moveeffectors(void)   //STATNUM 3
                 }
                 break;
             case 29:
+                sinwave_seen = 1;
                 s->hitag += 64;
                 l = mulscale12((long)s->yvel,sintable[s->hitag&2047]);
                 sc->floorz = s->z + l;
@@ -7123,6 +7142,7 @@ void moveeffectors(void)   //STATNUM 3
     }
 
          //Sloped sin-wave floors!
+     if(sinwave_seen)   /* PS1: the pass above visited no lotag-29 effector, so there is nothing to align */
      for(i=headspritestat[3];i>=0;i=nextspritestat[i])
      {
           s = &sprite[i];

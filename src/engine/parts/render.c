@@ -32,6 +32,7 @@ static int rend_sync_loads;      /* 2D path (rotatesprite): load missing tiles s
 static int rend_in_2d;           /* inside rotatesprite: marks the 2D phase (no primitive reserve) */
 static int rend_2d_async_mode;   /* PS1: in-game overlays: a missing tile is queued (sprite priority) and skipped this frame instead of loaded synchronously */
 void rend_2d_async(int on) { rend_2d_async_mode = on; }
+int rend_2d_skips;               /* PS1: 2D draws skipped because their tile was not resident (async mode): the status bar redraws itself after one */
 int rend_dropped_3d;             /* 3D strips/quads dropped because only the 2D/tint reserve was left (stat) */
 int rend_mirrors_supported = 0;  /* completemirror() cannot reverse the screen on the GPU path: the game skips its mirror pass */
 static int keepalive_frame = -1;
@@ -343,7 +344,7 @@ static void emit_quad_pieces(const TexRef *ref, u16 clut, const QV *q, int trans
 		TexRef pref;
 		QV c[4];
 		if (piece < 0 || piece >= ref->npieces) return;
-		if (!(rend_sync_loads ? tex_lookup_sync(ref->picnum, piece, &pref) : tex_lookup(ref->picnum, piece, &pref))) return;
+		if (!(rend_sync_loads ? tex_lookup_sync(ref->picnum, piece, &pref) : tex_lookup(ref->picnum, piece, &pref))) { rend_2d_skips++; return; }
 		int ulim = (pref.u + pref.w <= 255) ? pref.w : pref.w - 1;   /* exclusive edge u==w is never sampled: allowed while the u8 coordinate fits */
 		int vlim = (pref.v + pref.h <= 255) ? pref.h : pref.h - 1;
 		for (i = 0; i < 4; i++) {
@@ -1486,7 +1487,7 @@ static void dorotatesprite(long sx, long sy, long z, short a, short picnum, sign
 		QV q[4];
 		int k;
 		if (rend_sync_loads) { if (!tex_lookup_sync(picnum, 0, &ref)) { rend_in_2d = 0; rend_sync_loads = 0; if (clipped) set_cliprect(0, 0, xdim - 1, ydim - 1); return; } }
-		else if (!tex_resident(picnum, 1) || !tex_lookup(picnum, 0, &ref)) { rend_in_2d = 0; if (clipped) set_cliprect(0, 0, xdim - 1, ydim - 1); return; }   /* a partial miss skips the whole tile this frame */
+		else if (!tex_resident(picnum, 1) || !tex_lookup(picnum, 0, &ref)) { rend_2d_skips++; rend_in_2d = 0; if (clipped) set_cliprect(0, 0, xdim - 1, ydim - 1); return; }   /* a partial miss skips the whole tile this frame */
 		int ufar = xsiz, vfar = ysiz;
 		/* PS1: far corners sit on the exclusive edge xsiz/ysiz so a 1:1 glyph samples every texel (the GPU
 		   reads texel floor(u) at a pixel's left/top edge); -1 only if the 8-bit window cannot hold it */

@@ -78,6 +78,7 @@ Environment variables read by `build.sh` (and by `build.ps1`, see below):
 | `DUKE_PYTHON` | found by CMake | Python interpreter for the asset step (passed as `-DPython3_EXECUTABLE=`); needs `numpy` and `Pillow` |
 | `DUKE_GAME_OPT` | `-Os` (CMake default) | Optimisation flag for `src/game/*.c`; empty restores the SDK's `-O2` |
 | `DUKE_GAME_KEEP` | `actors` | Semicolon-separated `src/game` sources (base names) kept at `-O2` (`ps1_control` and `ps1_platform` always are) |
+| `DUKE_ENGINE_OPT` | `-O3` (CMake default) | Optimisation flags for `src/engine/*.c`; empty restores the SDK's `-O2` (16 KB less code, renderer 1–2.6% slower) |
 
 Debug switches (set through `EXTRA_CFLAGS`):
 
@@ -141,6 +142,7 @@ named parameters, which override the environment variable of the same setting:
 | `-ExtraCFlags` | `EXTRA_CFLAGS` |
 | `-GameOpt` | `DUKE_GAME_OPT` |
 | `-GameKeep` | `DUKE_GAME_KEEP` |
+| `-EngineOpt` | `DUKE_ENGINE_OPT` |
 | `-Python` | `DUKE_PYTHON` |
 
 ```powershell

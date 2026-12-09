@@ -346,7 +346,7 @@ static void evict_slot(int s)
 {
 	Slot *sl = &slots[s];
 #ifdef PS1_TEXTRACE
-	if (sl->picnum == PS1_TEXTRACE) dbg("TT evict vs %d lastuse %u texframe %u state %d\n", video_vsync_count(), (unsigned)sl->lastuse, (unsigned)texframe, sl->state);
+	if (sl->picnum == PS1_TEXTRACE) dbg("TT evict piece %d vs %d lastuse %u texframe %u state %d\n", sl->piece, video_vsync_count(), (unsigned)sl->lastuse, (unsigned)texframe, sl->state);
 #endif
 	if (sl->node >= 0) {
 		u32 n = node_texels(sl->node);
@@ -669,7 +669,7 @@ static int begin_load(int picnum, int piece, int *stride, int *h, u32 *sector)
 	}
 	sl->picnum = picnum; sl->piece = piece; sl->state = 1; sl->lock = 0; sl->half = half;
 #ifdef PS1_TEXTRACE
-	if (picnum == PS1_TEXTRACE) dbg("TT begin vs %d preloading %d half %d\n", video_vsync_count(), preloading, half);
+	if (picnum == PS1_TEXTRACE) dbg("TT begin piece %d slot %d vs %d preloading %d half %d texframe %u\n", piece, s, video_vsync_count(), preloading, half, (unsigned)texframe);
 #endif
 	/* PS1: a preloaded wall/floor tile has not been drawn yet: stamped just outside the active window (newer than
 	   read-ahead/prefetch tiles, which have lastuse 0), so the preload does not make the working set look big (half-res
@@ -696,7 +696,7 @@ static void finish_load_from(int s, int stride, int h, const void *src)
 	DrawSync(0);   /* called while the GPU is idle (see tex_frame); the staging buffer is reused right after */
 	sl->state = 2;
 #ifdef PS1_TEXTRACE
-	if (sl->picnum == PS1_TEXTRACE) dbg("TT done vs %d\n", video_vsync_count());
+	if (sl->picnum == PS1_TEXTRACE) dbg("TT done piece %d slot %d vs %d at vram %d,%d %dx%d\n", sl->piece, s, video_vsync_count(), r.x, r.y, r.w, r.h);
 #endif
 	tex_stat_loads++;
 }
@@ -1416,9 +1416,23 @@ int tex_lookup_sync(int picnum, int piece, TexRef *out)
 {
 	if (lookup(picnum, piece, out, 0)) return 1;
 	/* finish any in-flight async load first so the staging buffer is free */
+#ifdef PS1_PROF
+	{ int t0 = video_vsync_count(); while (!inflight_finish()) ; tex_preload(picnum); dbg("PROF sync load: tile %d took %d vsyncs (frame %u)\n", picnum, video_vsync_count() - t0, (unsigned)texframe); }
+#else
 	while (!inflight_finish()) ;
 	tex_preload(picnum);
+#endif
 	return lookup(picnum, piece, out, 0);
+}
+/* PS1: the tile is on screen without being drawn this frame (the status bar is only redrawn when it changes): it
+   counts as used, so the LRU does not evict it from under the display. */
+void tex_touch(int picnum)
+{
+	int p, np = tilenpieces[picnum] ? tilenpieces[picnum] : 1;
+	for (p = 0; p < np; p++) {
+		int s = find_slot(picnum, p);
+		if (s >= 0 && slots[s].state == 2) slots[s].lastuse = texframe;
+	}
 }
 int tex_vram_used(void) { return vram_used; }
 /* VRAM pages in use as wall/floor (buddy) pages: the level preload stops at a page count (premap.c docacheit) */
