@@ -110,17 +110,24 @@ typedef struct {
 	u16 picnum;
 	u8 piece, state;   /* state: 0 empty, 1 loading, 2 resident */
 	s16 node;
-	u8 lock;
+	u8 lock;           /* LK_* bits */
 	u8 half;
 	u32 lastuse;
 	u16 w, h, xoff, yoff;
 	u8 page, sx, sy, sh;   /* shelf-class slot (node < 0): page, texel x, row y, shelf height / 4. Buddy slot: sh = 1 for an upgrade copy (SLOT_UPG) */
 } Slot;
 static Slot slots[MAXSLOTS];
+static int nslot;                /* PS1: all slots from nslot on are empty (bounds the scans: ~400 of MAXSLOTS are used) */
+static int slot_hint;            /* all slots below it are in use (alloc_slot) */
 /* full-res copy of a tile whose half-res copy is still the one tile2slot[] points to (see upgrade_start); kept in the otherwise unused
    `sh` of buddy slots so that the slot stays 24 bytes */
 #define SLOT_UPG(sl) ((sl)->node >= 0 && (sl)->sh)
 static void shelf_free(const Slot *sl);
+/* PS1: Slot.lock. HARD: never evicted (fonts, loading art), survives tex_flush(). KEEP (tex_keep): the slot counts as
+   used this frame but not as working set; NEW is set by the call and shifted into OLD every 32 frames (tex_frame). */
+#define LK_HARD 1
+#define LK_KEEP_NEW 2
+#define LK_KEEP (2 | 4)
 static u16 tile2slot[MAXTILES];   /* piece 0 slot or 0xffff */
 static u32 vram_used;             /* resident block texels */
 #define VRAM_TEXELS (768 * 512 * 2)
@@ -156,18 +163,26 @@ int tex_stat_halfloads, tex_stat_oldhalf;   /* cumulative loads: chosen half-res
    begin_load/evict_slot. */
 static u32 active_texels, active_frame;
 static inline u32 node_texels(int n) { return (1u << nodes[n].lw) * (1u << nodes[n].lh); }
-static inline u32 slot_texels(const Slot *sl)
+/* PS1: the _i forms are forced inline into the slot scans; the other callers share one out-of-line copy */
+static inline __attribute__((always_inline)) u32 slot_texels_i(const Slot *sl)
 {
-	return sl->node >= 0 ? node_texels(sl->node) : (u32)piece_stride(sl->w) * (sl->sh * 4);
+	if (sl->node >= 0) { const Node *n = &nodes[sl->node]; return (1u << n->lw) * (1u << n->lh); }
+	return (u32)piece_stride(sl->w) * (sl->sh * 4);
 }
-static inline int slot_active(const Slot *sl) { return sl->lock || sl->lastuse + PRESSURE_WINDOW >= texframe; }
+static inline __attribute__((always_inline)) int slot_active_i(const Slot *sl)
+{
+	return (sl->lock & LK_HARD) || (!(sl->lock & LK_KEEP) && sl->lastuse + PRESSURE_WINDOW >= texframe);
+}
+static inline u32 slot_texels(const Slot *sl) { return slot_texels_i(sl); }
+static inline int slot_active(const Slot *sl) { return slot_active_i(sl); }
+__attribute__((noinline, optimize("O2")))
 static u32 active_texels_now(void)
 {
 	if (active_frame != texframe) {
 		u32 t = 0;
-		int s;
-		for (s = 0; s < MAXSLOTS; s++)
-			if (slots[s].state && slot_active(&slots[s])) t += slot_texels(&slots[s]);
+		const Slot *sl, *end = slots + nslot;
+		for (sl = slots; sl < end; sl++)
+			if (sl->state && slot_active_i(sl)) t += slot_texels_i(sl);
 		active_texels = t; active_frame = texframe;
 	}
 	return active_texels;
@@ -209,14 +224,34 @@ static u32 evict_count;   /* number of LRU evictions: a read-ahead run stops at 
 #endif
 static u16 pfq[PFQ_LEN];
 static int pfn;
+/* PS1: animation look-ahead. ANIMFAM (mkdata.py) lists sorted, disjoint (first,last) tile ranges of short-lived effect
+   animations. A real miss of frame t also wishes for t+1..last, in a pinned section at the head of the wish list
+   (pfq[0..pfa-1]) that tex_prefetch_begin() keeps: the frames ride in the request's CD window or in the next idle run,
+   with prefetch semantics; those still unloaded after AF_TTL frames are forgotten. */
+#define MAXFAM 64
+#define AF_MAX 24                /* pinned entries (< PFQ_LEN) */
+#define AF_TTL 30
+static u16 fam[MAXFAM][2];
+static int nfam, pfa;
+static u32 af_until;
 #define PF_BUDGET 64             /* tiles that may be wish-listed per sector change (the walk can exceed the cache; standing still must go quiet) */
 static int pf_budget;
 static u32 pf_wait;              /* no prefetch before this frame (the last one found no room) */
 static u32 cd_pos;               /* CD head position after the last streaming read, sectors relative to TILEDATA (see pick_nearest) */
 static u32 evict_age = 1;        /* evict_lru() spares slots used within the last evict_age frames */
+/* PS1: superset of the wish-listed tile numbers modulo 512, so that most pf_find() misses need no scan */
+static u32 pfbits[16];
+static inline void pf_mark(int picnum) { pfbits[(picnum >> 5) & 15] |= 1u << (picnum & 31); }
+static void pf_rehash(void)
+{
+	int i;
+	memset(pfbits, 0, sizeof(pfbits));
+	for (i = 0; i < pfn; i++) pf_mark(pfq[i]);
+}
 static int pf_find(int picnum)
 {
 	int i;
+	if (!(pfbits[(picnum >> 5) & 15] & (1u << (picnum & 31)))) return -1;
 	for (i = 0; i < pfn; i++) if (pfq[i] == picnum) return i;
 	return -1;
 }
@@ -224,7 +259,16 @@ static int pf_find(int picnum)
 static void pf_remove(int picnum)
 {
 	int i = pf_find(picnum);
-	if (i >= 0) memmove(&pfq[i], &pfq[i + 1], (--pfn - i) * sizeof(pfq[0]));
+	if (i < 0) return;
+	memmove(&pfq[i], &pfq[i + 1], (--pfn - i) * sizeof(pfq[0]));
+	if (i < pfa) pfa--;
+}
+/* forget the animation frames still pinned */
+static void af_drop(void)
+{
+	pfn -= pfa;
+	memmove(pfq, pfq + pfa, pfn * sizeof(pfq[0]));
+	pfa = 0;
 }
 
 #ifdef PS1_PROF
@@ -290,6 +334,14 @@ static const PakEntry *tiledata;
 static u8 force_full;    /* upgrade_start(): piece_info() picks the full-res copy of a tile that has a half-res one */
 static u8 preloading;    /* tex_preload_list(): slots are stamped as used just outside the active window (begin_load) */
 
+/* PS1: real pressure = a request (not a prefetch or the level preload) found no room, or only by evicting a tile of the
+   working set. For PRESSURE_WINDOW frames the held weapon frames then give way to the scene (tex_keep, af_add). Kept
+   slots are stamped every frame and are not counted, so the keep cannot raise the flag by itself. */
+static u32 pressure_until;
+int tex_pressure(void) { return texframe < pressure_until; }
+static void press(void) { if (evict_age == 1 && !preloading) pressure_until = texframe + PRESSURE_WINDOW; }
+static void press_victim(const Slot *sl) { if (!(sl->lock & LK_KEEP) && sl->lastuse + PRESSURE_WINDOW >= texframe) press(); }
+
 /* returns 1 if the half-resolution copy was selected */
 static int piece_info(int picnum, int piece, int *xoff, int *yoff, int *w, int *h, u32 *sector)
 {
@@ -321,6 +373,7 @@ void tex_init(void)
 	}
 	for (i = 0; i < NPAGES; i++) pclass[i] = 0;
 	for (i = 0; i < MAXSLOTS; i++) slots[i].state = 0;
+	nslot = slot_hint = 0;
 	for (i = 0; i < MAXTILES; i++) tile2slot[i] = 0xffff;
 	memset(pendingbit, 0, sizeof(pendingbit));
 	qhead = qtail = nprio = 0;
@@ -328,6 +381,11 @@ void tex_init(void)
 	if (!tiledata) fatal("TILEDATA missing");
 	const PakEntry *e = pak_find("PIECES");
 	if (e && DAT_NUMPIECES > 0) pak_read_bytes(e, 0, piecetab, sizeof(PieceRec) * DAT_NUMPIECES);
+	e = pak_find("ANIMFAM");
+	if (e) {
+		int n = pak_read_bytes(e, 0, fam, sizeof(fam));
+		if (n > 0) nfam = n / sizeof(fam[0]);
+	}
 	tex_stat_resident = tex_stat_half = tex_stat_halfspr = tex_stat_upgrades = 0;
 	ph_n = 0; ph_texels = 0; memset(ph_idx, 0, sizeof(ph_idx));
 	active_texels = 0; active_frame = 0;
@@ -337,8 +395,8 @@ static int find_slot(int picnum, int piece)
 {
 	int s = tile2slot[picnum];
 	if (piece == 0) return (s == 0xffff) ? -1 : s;
-	for (s = 0; s < MAXSLOTS; s++)
-		if (slots[s].state && slots[s].picnum == picnum && slots[s].piece == piece) return s;
+	for (s = 0; s < nslot; s++)
+		if (slots[s].picnum == picnum && slots[s].piece == piece && slots[s].state) return s;
 	return -1;
 }
 
@@ -348,41 +406,40 @@ static void evict_slot(int s)
 #ifdef PS1_TEXTRACE
 	if (sl->picnum == PS1_TEXTRACE) dbg("TT evict piece %d vs %d lastuse %u texframe %u state %d\n", sl->piece, video_vsync_count(), (unsigned)sl->lastuse, (unsigned)texframe, sl->state);
 #endif
-	if (sl->node >= 0) {
-		u32 n = node_texels(sl->node);
-		vram_used -= n;
-		if (active_frame == texframe && slot_active(sl)) active_texels = active_texels > n ? active_texels - n : 0;
-		{
-			int pg = nodes[sl->node].page;
-			node_free(sl->node);
-			if (nodes[roots[pg]].state == 0) pclass[pg] = 0;
-		}
-	} else {
+	{
 		u32 n = slot_texels(sl);
 		vram_used -= n;
 		if (active_frame == texframe && slot_active(sl)) active_texels = active_texels > n ? active_texels - n : 0;
-		shelf_free(sl);
 	}
+	if (sl->node >= 0) {
+		int pg = nodes[sl->node].page;
+		node_free(sl->node);
+		if (nodes[roots[pg]].state == 0) pclass[pg] = 0;
+	} else shelf_free(sl);
 	if (sl->piece == 0 && tile2slot[sl->picnum] == s) tile2slot[sl->picnum] = 0xffff;   /* (an upgrade copy is not the tile's slot yet) */
 	if (sl->half) { if (tileflags[sl->picnum] & 2) tex_stat_halfspr--; else tex_stat_half--; }
 	sl->state = 0; sl->node = -1;
+	if (s < slot_hint) slot_hint = s;
+	while (nslot && !slots[nslot - 1].state) nslot--;
 	tex_stat_resident--;
 }
 
 /* cls: 0 = any slot, 1 = buddy-class slots, 2 = shelf-class slots (the class that has to make room) */
+__attribute__((optimize("O2")))
 static int evict_lru(int cls)
 {
 	int s, best = -1;
 	u32 oldest = 0xffffffff;
-	for (s = 0; s < MAXSLOTS; s++) {
+	for (s = 0; s < nslot; s++) {
 		Slot *sl = &slots[s];
-		if (sl->state != 2 || sl->lock) continue;
+		if (sl->state != 2 || (sl->lock & LK_HARD)) continue;
 		if (cls && (cls == 2) != (sl->node < 0)) continue;
 		if (sl->lastuse + evict_age > texframe) continue;   /* used within the last evict_age frames (1 = this frame) */
 		if (evict_age > 1 && !sl->lastuse) continue;       /* a prefetch never displaces another unused prefetch/read-ahead tile */
 		if (sl->lastuse < oldest) { oldest = sl->lastuse; best = s; }
 	}
 	if (best < 0) return 0;
+	press_victim(&slots[best]);
 	evict_slot(best);
 	evict_count++;
 	return 1;
@@ -399,18 +456,18 @@ static int reclaim_stale(int cls)
 	u8 bad[NPAGES];
 	int s, p, best = -1;
 	memset(used, 0, sizeof(used)); memset(bad, 0, sizeof(bad));
-	for (s = 0; s < MAXSLOTS; s++) {
+	for (s = 0; s < nslot; s++) {
 		const Slot *sl = &slots[s];
 		if (!sl->state) continue;
 		p = slot_page(sl);
-		if (sl->state != 2 || sl->lock || sl->lastuse + PRESSURE_WINDOW >= texframe || (evict_age > 1 && !sl->lastuse)) bad[p] = 1;
+		if (sl->state != 2 || (sl->lock & LK_HARD) || sl->lastuse + PRESSURE_WINDOW >= texframe || (evict_age > 1 && !sl->lastuse)) bad[p] = 1;
 		used[p] += slot_texels(sl);
 	}
 	for (p = 0; p < ph_n; p++) bad[nodes[ph[p].node].page] = 1;   /* PS1: a page holding placeholders cannot be emptied */
 	for (p = 0; p < NPAGES; p++)
 		if (pclass[p] == cls && !bad[p] && (best < 0 || used[p] < used[best])) best = p;
 	if (best < 0) return 0;
-	for (s = 0; s < MAXSLOTS; s++)
+	for (s = 0; s < nslot; s++)
 		if (slots[s].state && slot_page(&slots[s]) == best) { evict_slot(s); evict_count++; }
 	return 1;
 }
@@ -561,13 +618,13 @@ static int shelf_evict(int H, u32 age)
 	memset(last, 0, sizeof(last)); memset(bad, 0, sizeof(bad)); memset(yi, 0xff, sizeof(yi));
 	/* PS1: shelf index by y/4: a linear search per slot made one call cost several vsyncs (a whole-shelf eviction) */
 	for (p = 0; p < NPAGES; p++) if (pclass[p] == 2) for (i = 0; i < nshelf[p]; i++) yi[p][shelves[p][i].y >> 2] = i;
-	for (s = 0; s < MAXSLOTS; s++) {
+	for (s = 0; s < nslot; s++) {
 		const Slot *sl = &slots[s];
 		if (!sl->state || sl->node >= 0) continue;
 		p = sl->page;
 		i = yi[p][sl->sy >> 2];
 		if (i == 0xff) continue;
-		if (sl->state != 2 || sl->lock || sl->lastuse + age > texframe || (evict_age > 1 && !sl->lastuse)) bad[p][i] = 1;
+		if (sl->state != 2 || (sl->lock & LK_HARD) || sl->lastuse + age > texframe || (evict_age > 1 && !sl->lastuse)) bad[p][i] = 1;
 		if (sl->lastuse > last[p][i]) last[p][i] = sl->lastuse;
 	}
 	for (p = 0; p < NPAGES; p++) if (pclass[p] == 2)
@@ -585,9 +642,9 @@ static int shelf_evict(int H, u32 age)
 	if (bp < 0) return 0;
 	{
 		int y0 = shelves[bp][bi].y, y1 = shelves[bp][bj].y + shelves[bp][bj].h4 * 4;
-		for (s = 0; s < MAXSLOTS; s++) {
+		for (s = 0; s < nslot; s++) {
 			const Slot *sl = &slots[s];
-			if (sl->state && sl->node < 0 && sl->page == bp && sl->sy >= y0 && sl->sy < y1) { evict_slot(s); evict_count++; n++; }
+			if (sl->state && sl->node < 0 && sl->page == bp && sl->sy >= y0 && sl->sy < y1) { press_victim(sl); evict_slot(s); evict_count++; n++; }
 		}
 	}
 #ifdef PS1_PROF
@@ -637,9 +694,9 @@ static int alloc_shelf(int stride, int rows, Slot *sl)
 static int alloc_slot(void)
 {
 	int s;
-	for (s = 0; s < MAXSLOTS; s++) if (!slots[s].state) return s;
+	for (s = slot_hint; s < MAXSLOTS; s++) if (!slots[s].state) return slot_hint = s;
 	if (!evict_lru(0)) return -1;
-	for (s = 0; s < MAXSLOTS; s++) if (!slots[s].state) return s;
+	for (s = slot_hint; s < MAXSLOTS; s++) if (!slots[s].state) return slot_hint = s;
 	return -1;
 }
 
@@ -655,19 +712,20 @@ static int begin_load(int picnum, int piece, int *stride, int *h, u32 *sector)
 	if (tilenpieces[picnum] <= 1 && (tileflags[picnum] & 1)) { if (half) tex_stat_halfloads++; if (vram_used > VRAM_PRESSURE) tex_stat_oldhalf++; }
 #endif
 	s = alloc_slot();
-	if (s < 0) return -1;
+	if (s < 0) { press(); return -1; }
 	Slot *sl = &slots[s];
 	if (tilenpieces[picnum] <= 1 && (tileflags[picnum] & 2)) {   /* sprite class: shelf allocator */
-		if (!alloc_shelf(piece_stride(w), piece_rows(hh), sl)) { PROF_FAIL(1); return -1; }
+		if (!alloc_shelf(piece_stride(w), piece_rows(hh), sl)) { PROF_FAIL(1); press(); return -1; }
 		sl->node = -1;
 	} else {
 		s16 n = alloc_block(w, hh);
-		if (n < 0) { PROF_FAIL(0); return -1; }
+		if (n < 0) { PROF_FAIL(0); press(); return -1; }
 		nodes[n].state = 2; nodes[n].slot = s;
 		sl->node = n;
 		sl->sh = force_full;
 	}
 	sl->picnum = picnum; sl->piece = piece; sl->state = 1; sl->lock = 0; sl->half = half;
+	if (s >= nslot) nslot = s + 1;
 #ifdef PS1_TEXTRACE
 	if (picnum == PS1_TEXTRACE) dbg("TT begin piece %d slot %d vs %d preloading %d half %d texframe %u\n", piece, s, video_vsync_count(), preloading, half, (unsigned)texframe);
 #endif
@@ -714,9 +772,35 @@ static void queue_add(int picnum)
 	qtail = next;
 	pendingbit[picnum >> 3] |= 1 << (picnum & 7);
 }
+/* PS1: a real miss of sprite-class frame picnum: pin the following frames of its animation to the wish list */
+static void af_add(int picnum)
+{
+	int lo = 0, hi = nfam, t, i;
+	if (tex_pressure() || tilenpieces[picnum] > 1 || !(tileflags[picnum] & 2)) return;
+	while (lo < hi) {   /* first range that ends at or after picnum */
+		int m = (lo + hi) >> 1;
+		if (fam[m][1] < picnum) lo = m + 1; else hi = m;
+	}
+	if (lo == nfam || fam[lo][0] > picnum) return;
+	for (t = picnum + 1; t <= fam[lo][1] && pfa < AF_MAX; t++) {
+		if (tilesizx[t] <= 0 || tilesizy[t] <= 0 || tilenpieces[t] > 1 || tile2slot[t] != 0xffff || PH_ONLY(t) ||
+			(pendingbit[t >> 3] & (1 << (t & 7)))) continue;
+		i = pf_find(t);
+		if (i >= 0) {
+			if (i < pfa) continue;
+			pf_remove(t);
+		} else if (pfn == PFQ_LEN) pfn--;   /* the farthest ordinary wish makes room */
+		memmove(&pfq[pfa + 1], &pfq[pfa], (pfn - pfa) * sizeof(pfq[0]));
+		pfq[pfa++] = t; pfn++; pf_mark(t);
+		af_until = texframe + AF_TTL;
+	}
+}
 static void queue_tile(int picnum)
 {
-	if (pfn && !(pendingbit[picnum >> 3] & (1 << (picnum & 7)))) pf_remove(picnum);   /* a real request supersedes the wish */
+	if (!(pendingbit[picnum >> 3] & (1 << (picnum & 7)))) {
+		if (pfn) pf_remove(picnum);   /* a real request supersedes the wish */
+		af_add(picnum);
+	}
 	queue_add(picnum);
 }
 
@@ -738,6 +822,7 @@ static void queue_tile_prio(int picnum)
 #endif
 	} else {
 		if (pfn) pf_remove(picnum);
+		af_add(picnum);
 		if (n == QLEN - 1) {   /* full: the newest wall/floor request is re-issued by the next frame that needs it */
 			qtail = (qtail - 1) & (QLEN - 1);
 			pendingbit[queue[qtail] >> 3] &= ~(1 << (queue[qtail] & 7));
@@ -770,18 +855,17 @@ static void mark_old(int s)
 }
 
 /* % of the cache VRAM that is free or held by unlocked slots used before but unused for PF_AGE frames */
+__attribute__((optimize("O2")))
 int tex_evictable_pct(void)
 {
 	u32 t = VRAM_TEXELS - vram_used;
-	int s;
-	for (s = 0; s < MAXSLOTS; s++) {
-		const Slot *sl = &slots[s];
-		if (sl->state == 2 && !sl->lock && sl->lastuse && sl->lastuse + PF_AGE < texframe) t += slot_texels(sl);
-	}
+	const Slot *sl, *end = slots + nslot;
+	for (sl = slots; sl < end; sl++)
+		if (sl->state == 2 && !(sl->lock & LK_HARD) && sl->lastuse && sl->lastuse + PF_AGE < texframe) t += slot_texels_i(sl);
 	return (int)(t * 100 / VRAM_TEXELS);
 }
 
-void tex_prefetch_begin(void) { pfn = 0; pf_budget = PF_BUDGET; }
+void tex_prefetch_begin(void) { pfn = pfa; pf_rehash(); pf_budget = PF_BUDGET; }   /* pinned animation frames stay */
 
 /* PS1: first 3D frame after a level start (tex_quiesce): the level preload stops at a VRAM budget, so tiles right
    next to the player can still be missing. Request the nearest PF_BOOT wish-list tiles now (the stream pump batches
@@ -799,7 +883,7 @@ void tex_prefetch_boot(void)
 	for (i = 0; i < pfn && n < PF_BOOT; i++)
 		if (tile2slot[pfq[i]] == 0xffff) list[n++] = pfq[i];
 	if (tex_vram_pct() < PF_BOOT_VRAM_PCT) for (i = 0; i < n; i++) queue_tile(list[i]);
-	pfn = 0;
+	pfn = pfa = 0;
 }
 
 int tex_prefetch(int picnum)
@@ -808,7 +892,7 @@ int tex_prefetch(int picnum)
 	if (tile2slot[picnum] != 0xffff || (pendingbit[picnum >> 3] & (1 << (picnum & 7))) || PH_ONLY(picnum) || pf_has(picnum)) return 0;
 	if (pfn >= PFQ_LEN || !pf_budget) return -1;
 	pf_budget--;
-	pfq[pfn++] = picnum;
+	pfq[pfn++] = picnum; pf_mark(picnum);
 	return 1;
 }
 
@@ -817,9 +901,12 @@ int tex_prefetch(int picnum)
    from the queue (they stay on the wish list for the next pump). */
 static void pf_issue(void)
 {
-	int i, w = 0;
-	for (i = 0; i < pfn; i++) if (tile2slot[pfq[i]] == 0xffff) pfq[w++] = pfq[i];
-	pfn = w;
+	int i, w = 0, na = 0;
+	for (i = 0; i < pfn; i++) if (tile2slot[pfq[i]] == 0xffff) {
+		if (i < pfa) na++;
+		pfq[w++] = pfq[i];
+	}
+	if (w != pfn) { pfn = w; pfa = na; pf_rehash(); }
 	if (!pfn || texframe < pf_wait || tex_evictable_pct() < TEX_RA_EVICT_PCT) return;
 	for (i = 0; i < pfn; i++) queue_add(pfq[i]);
 }
@@ -902,7 +989,7 @@ void tex_preload_range(int first, int last, int lock)
 		}
 		for (i = 0; i < n; i++) {
 			finish_load_from(run[i].slot, run[i].stride, run[i].h, (const u8 *)staging + run[i].off * 2048);
-			if (lock) slots[run[i].slot].lock = 1;
+			if (lock) slots[run[i].slot].lock |= LK_HARD;
 		}
 	}
 }
@@ -1092,9 +1179,12 @@ static void start_run(int picnum, u16 qfh)
 			int xo, yo, w, h, st2, h2, s2, secs, off;
 			u32 sec, sec2;
 			if (x == pfn) ev = evict_count;   /* neighbour read-ahead (below) never evicts */
-			if (x < pfn) { t = pfq[x]; lim = end + 16 > TEX_WIN ? TEX_WIN : end + 16; }
+			if (x < pfn) { t = pfq[x]; lim = x < pfa || end + 16 > TEX_WIN ? TEX_WIN : end + 16; }   /* animation frames: the whole window */
 			else { t = t0 + x - pfn; lim = ra; }
 			if (tilesizx[t] <= 0 || tilesizy[t] <= 0 || tilenpieces[t] > 1 || tile2slot[t] != 0xffff || PH_ONLY(t)) continue;
+			/* PS1: neither copy starts inside the window (most neighbours): no need for the half-res choice (the
+			   working-set total it reads was made current by the head's begin_load) */
+			if (tilesect[t] - lo >= (u32)lim && (!(tileflags[t] & 1) || tileaux[t] - lo >= (u32)lim)) continue;
 			if ((piece_info(t, 0, &xo, &yo, &w, &h, &sec) && !TEX_FORCE_HALF(t)) || w <= 0 || h <= 0) continue;
 			secs = (piece_stride(w) * piece_rows(h) + 2047) / 2048;
 			if (sec < lo || (int)(sec - lo) + secs > lim) continue;
@@ -1191,7 +1281,7 @@ static void upgrade_start(void)
 	int s, best = -1, stride, hh, s2, secs, pic;
 	u32 sec;
 	if (low_frames < UPG_FRAMES || texframe < upg_wait) return;
-	for (s = 0; s < MAXSLOTS; s++) {
+	for (s = 0; s < nslot; s++) {
 		const Slot *sl = &slots[s];
 		if (sl->state != 2 || !sl->half || sl->piece || SLOT_UPG(sl) || (tileflags[sl->picnum] & 2) || sl->lastuse + UPG_USED < texframe) continue;
 		if (best < 0 || sl->lastuse > slots[best].lastuse) best = s;
@@ -1214,7 +1304,10 @@ static void pump(void)
 {
 	if (!inflight_finish()) return;
 	if (pak_busy()) return;   /* a music block read is in flight or the previous read's pause has not completed: retry next frame */
-	if (qhead == qtail && pfn) pf_issue();
+	if (qhead == qtail) {
+		if (pfa && texframe >= af_until) af_drop();   /* (the queue is empty: no dropped frame is left in it as a real request) */
+		if (pfn) pf_issue();
+	}
 	while (qhead != qtail) {
 		int picnum, n = (qtail - qhead) & (QLEN - 1);
 		if (n > 1) pick_nearest(n);
@@ -1412,6 +1505,27 @@ int tex_resident(int picnum, int request)
 	return ok;
 }
 
+/* PS1: tex_resident(picnum,1) + tex_touch() for a tile about to be drawn (first-person frames), but outside the working
+   set: a family that is only held in VRAM must not turn the walls half resolution */
+__attribute__((optimize("O2")))
+void tex_keep(int picnum, int always)
+{
+	int p = 0, np = tilenpieces[picnum] ? tilenpieces[picnum] : 1;
+	if (!always && tex_pressure()) return;   /* no stamp, no request: the keep expires and the slot is reclaimable */
+	do {
+		int s = find_slot(picnum, p);
+		Slot *sl;
+		if (s < 0) { queue_tile_prio(picnum); return; }
+		sl = &slots[s];
+		if (!(sl->lock & LK_HARD) && slot_active(sl) && active_frame == texframe) {   /* leaves the cached total */
+			u32 b = slot_texels(sl);
+			active_texels = active_texels > b ? active_texels - b : 0;
+		}
+		sl->lock |= LK_KEEP_NEW;
+		if (sl->state == 2) sl->lastuse = texframe;
+	} while (++p < np);
+}
+
 int tex_lookup_sync(int picnum, int piece, TexRef *out)
 {
 	if (lookup(picnum, piece, out, 0)) return 1;
@@ -1449,6 +1563,16 @@ void tex_frame(void)
 {
 	pump();        /* before texframe++: slots touched by the frame being submitted stay protected */
 	texframe++;
+	if (!(texframe & 31)) {   /* PS1: KEEP expires: NEW becomes OLD, OLD is dropped */
+		int s;
+		for (s = 0; s < nslot; s++) {   /* (empty slots: begin_load() resets the bits) */
+			Slot *sl = &slots[s];
+			int l = sl->lock, n = (l & LK_HARD) | ((l & LK_KEEP_NEW) << 1);
+			/* ended without a draw since: just outside the working-set window, not the newest nor the stalest */
+			if ((l & LK_KEEP) && !(n & LK_KEEP) && sl->lastuse + 32 <= texframe) sl->lastuse = texframe - PRESSURE_WINDOW - 1;
+			sl->lock = n;
+		}
+	}
 	if (!(texframe & 7)) {   /* upgrade_start(): how long has the working set been small */
 		if (active_texels_now() * 100 < (u32)VRAM_TEXELS * UPG_PCT) low_frames += 8; else low_frames = 0;
 	}
@@ -1467,8 +1591,9 @@ void tex_quiesce(void)
 		for (i = 0; i < pre_n; i++) evict_slot(pre_q[i].slot);
 		pre_n = 0; pre_queued = pre_done = 0;
 	}
-	qhead = qtail = nprio = 0; pfn = 0; pf_boot_pending = 1;
+	qhead = qtail = nprio = 0; pfn = pfa = 0; pf_boot_pending = 1;
 	memset(pendingbit, 0, sizeof(pendingbit));
+	pressure_until = 0;
 }
 
 void tex_flush(void)
@@ -1476,7 +1601,7 @@ void tex_flush(void)
 	int s;
 	tex_quiesce();
 	/* PS1: locked slots (fonts, the loading screen art) survive: the level loader keeps drawing them */
-	for (s = 0; s < MAXSLOTS; s++) if (slots[s].state && !slots[s].lock) evict_slot(s);
+	for (s = 0; s < MAXSLOTS; s++) if (slots[s].state && !(slots[s].lock & LK_HARD)) evict_slot(s);
 	ph_free();
 	low_frames = upg_wait = 0;
 }
@@ -1486,6 +1611,6 @@ void tex_lock(int picnum, int lock)
 	int p, np = tilenpieces[picnum] ? tilenpieces[picnum] : 1;
 	for (p = 0; p < np; p++) {   /* PS1: every piece of a multi-piece tile (the loading screen art) */
 		int s = find_slot(picnum, p);
-		if (s >= 0) slots[s].lock = lock;
+		if (s >= 0) slots[s].lock = (slots[s].lock & ~LK_HARD) | (lock ? LK_HARD : 0);
 	}
 }

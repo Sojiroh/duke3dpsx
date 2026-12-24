@@ -76,6 +76,25 @@ void cachefonts(void)
     dbg("cachefonts: vram %d%%\n", tex_vram_pct());
 }
 
+/* PS1: the first-person tile families cachegoodsprites() marked (player.c weaponfamily(): first tile | offset mask<<16):
+   the held weapon and the quick kick. docacheit() preloads them whatever its budget says */
+extern unsigned long weaponfamily(short weapon);
+static unsigned long pre_fam[2];
+
+static int pre_weapon(short t)
+{
+    int i;
+    for(i=0;i<2;i++)
+    {
+        unsigned d = t - (short)(pre_fam[i]&0xffff);
+        if(d < 16 && ((pre_fam[i]>>16)>>d)&1) return 1;
+    }
+    return 0;
+}
+
+/* VRAM texels of a tile as texcache.c uploads it (stride multiple of 16, rows multiple of 4) */
+#define PRE_TEXELS(t) ((long)((tilesizx[t]+15)&~15)*((tilesizy[t]+3)&~3))
+
 void cachegoodsprites(void)
 {
     short i;
@@ -87,13 +106,16 @@ void cachegoodsprites(void)
     for(i=STARTALPHANUM;i<ENDALPHANUM+1;i++)
         tloadtile(i);
 
-    /* PS1: the pistol's idle/fire frames and its reload frames: every level starts with the reload animation
-       (kickback_pic = 5), which was invisible while its tiles streamed in (mkdata.py level_tile_ranks() puts the
-       same list first in the level's disc group) */
+    /* PS1: all the frames of the weapon the player starts the level (or the savegame) with, so that its reload and first
+       shot are visible; the other weapons are requested when selected (player.c keepweapontiles()) */
+    pre_fam[0] = weaponfamily(ps[myconnectindex].curr_weapon);
+    pre_fam[1] = weaponfamily(KNEE_WEAPON);
+    for(i=0;i<2;i++)
     {
-        static const char pistol[] = {0,1,2,4,5,6,8};
-        for( i = 0; i < (short)sizeof(pistol); i++ )
-            tloadtile(FIRSTGUN+pistol[i]);
+        unsigned long m;
+        short t;
+        for(t = pre_fam[i]&0xffff, m = pre_fam[i]>>16; m; t++, m >>= 1)
+            if(m&1) tloadtile(t);
     }
 }
 
@@ -164,8 +186,10 @@ extern int tex_vram_pct(void);
 extern int tex_buddy_pages(void);
 /* % of VRAM the preload may add. The level group is ordered by distance from the start, so this buys the nearest
    ~7 hops. E1L1 emulator runs: 39% = 440 vs level load, 111 misses in the first 120 frames; 55% = 500 vs, 86;
-   70% = 584 vs, 83 (load time grows ~4 vs per %, misses flatten). */
-#define PRELOAD_BUDGET_PCT 55
+   70% = 584 vs, 83 (load time grows ~4 vs per %, misses flatten). 58: the quick-kick frames (3% of the cache) are now
+   preloaded with the weapon and held back from the budget; with 55 the walls lost that share (E1L2 frozen start: 135
+   misses instead of 61; 58 gives 68). */
+#define PRELOAD_BUDGET_PCT 58
 #define PRELOAD_BUDDY_PAGES 8   /* of 12 VRAM pages (the base build ended its preload on 8 buddy + 4 shelf pages) */
 #define PRELOAD_MAX 400         /* >= the most tiles any map requests (353, E3L8) */
 
@@ -182,7 +206,7 @@ void docacheit(void)
     /* PS1: load the tiles marked by tloadtile() in CD sector order (no back-and-forth seeks), up to a
        VRAM budget; the rest streams in on demand. */
     static short list[PRELOAD_MAX];
-    long i, j, n = 0, k;
+    long i, j, n = 0, k, weap = 0;
     u32 key;
     /* PS1: callers flush the cache first, so what is resident is locked (fonts, loading screen art) and the
        budget is relative to it */
@@ -205,15 +229,19 @@ void docacheit(void)
 
     /* PS1: the list is in disc order and the level group stores the tiles contiguously, so tex_preload_list()
        reads runs of neighbouring tiles with one CD command; done in chunks to honour the VRAM budget */
+    /* PS1: the weapon frames may lie anywhere on the disc (also past the budget cut): their VRAM is held back from the
+       budget and those not reached are allocated after the loop, so the reads stay in disc order */
+    for(i=0;i<n;i++) if(pre_weapon(list[i])) weap += PRE_TEXELS(list[i]);
     pre_f = 1;
     tex_preload_progress = pre_progress;
     for(i=0;i<n;)
     {
         /* PS1: also stop at PRELOAD_BUDDY_PAGES wall/floor pages: full-res walls and the placeholders scatter over more
            pages than the % budget suggests (E2L1: 11 of 12), leaving the sprites' shelf pages starved (weapon not drawn) */
-        if(tex_vram_pct() >= cap || tex_buddy_pages() >= PRELOAD_BUDDY_PAGES) break;
+        if(tex_vram_pct() >= cap - weap*100/(768*512*2) || tex_buddy_pages() >= PRELOAD_BUDDY_PAGES) break;
         k = n-i < 12 ? n-i : 12;
         tex_preload_list(list+i,(int)k);
+        for(j=i;j<i+k;j++) if(pre_weapon(list[j])) weap -= PRE_TEXELS(list[j]);
         i += k;
         /* PS1: loading screen: the preload ends when the list or the VRAM budget runs out, whichever is
            nearer; the bar follows the larger of the two fractions */
@@ -222,6 +250,8 @@ void docacheit(void)
         pre_f = k > pct ? k : pct;   /* the allocation fraction: the bar follows the reads (tex_preload_progress), scaled by it */
         getpackets();
     }
+    for(;i<n;i++)
+        if(pre_weapon(list[i])) tex_preload_list(list+i,1);
     pre_f = 100;
     tex_preload_flush();           /* the CD reads of the tiles allocated above (texcache.c: issued in disc order, 64 tiles at a time) */
     tex_preload_progress = 0;
@@ -1327,6 +1357,15 @@ void enterlevel(char g)
     resetpspritevars(g);
 #ifdef PS1_WARPX
     if(ud.warp_on) ud.god = 1;   /* the spot is usually in a monster's den */
+#endif
+#if defined(PS1_GIVEALL) && PS1_GIVEALL
+    /* PS1 debug: -DPS1_GIVEALL=1 start every level with all v1.3D weapons (not the expander) and full ammo */
+    for(i=KNEE_WEAPON;i<MAX_WEAPONS;i++)
+        if(i != GROW_WEAPON)
+        {
+            ps[myconnectindex].gotweapon[i] = 1;
+            ps[myconnectindex].ammo_amount[i] = max_ammo_amount[i];
+        }
 #endif
 
     cachedebug = 0;

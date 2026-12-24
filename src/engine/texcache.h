@@ -20,6 +20,8 @@ void *tex_staging(void);                              /* 64 KB CD staging buffer
 int tex_lookup(int picnum, int piece, TexRef *out);   /* 1 = resident (marks LRU) or a placeholder is returned (shift 2; the real load is queued); 0 = not (queues a load) */
 int tex_npieces(int picnum);
 int tex_resident(int picnum, int request);           /* 1 = all pieces resident (no LRU touch); request=1 queues a load when missing */
+void tex_keep(int picnum, int always);               /* missing: queued with sprite priority. While the call is repeated the tile counts as used every frame, but not as working set. Ignored under pressure unless always */
+int tex_pressure(void);                              /* 1 = a request recently found room only at the working set's expense */
 int tex_lookup_sync(int picnum, int piece, TexRef *out);  /* like tex_lookup but loads synchronously on a miss */
 void tex_preload(int picnum);
 void tex_preload_range(int first, int last, int lock);  /* single-piece tiles, batched CD reads, optionally locked resident */                         /* synchronous load of all pieces */

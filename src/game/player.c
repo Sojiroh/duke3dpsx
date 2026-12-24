@@ -1286,6 +1286,143 @@ char animateaccess(short gs,short snum)
 
 short fistsign;
 
+extern int tex_resident(int picnum, int request);
+extern void tex_keep(int picnum, int always);
+extern int tex_pressure(void);
+extern int tex_evictable_pct(void);
+
+/* PS1: the first-person tiles of each weapon as (first tile, bitmask of the offsets used). The VRAM cache streams from
+   CD and 2D draws never wait: a frame first requested when first drawn is invisible, so whole families are requested
+   when the weapon is selected / the hand animation starts */
+#define TILEFAM(first,mask) (((unsigned long)(mask)<<16) | (first))
+static const unsigned long weapfam[MAX_WEAPONS] =
+{
+    TILEFAM(KNEE,0x03),
+    TILEFAM(FIRSTGUN,0x177),            /* +0,1,2,4,5,6,8 */
+    TILEFAM(SHOTGUN,0x7f),
+    TILEFAM(CHAINGUN,0x7f),
+    TILEFAM(RPGGUN,0x0f),
+    TILEFAM(HANDREMOTE,0x3f),           /* HANDBOMB: with HANDTHROW (= HANDREMOTE+3): the detonator follows the throw at once */
+    TILEFAM(SHRINKER-2,0x1ff),
+    TILEFAM(DEVISTATOR,0x03),
+    TILEFAM(HANDHOLDINGLASER,0x0f),
+    TILEFAM(FREEZE,0x3d),               /* +0,2,3,4,5 */
+    TILEFAM(HANDREMOTE,0x3f),
+    TILEFAM(SHRINKER-2,0x1ff)           /* GROW */
+};
+
+/* the offsets of weapfam[] drawn at kickback_pic 0: all of a weapon being lowered that is ever on screen */
+static const unsigned short weapidle[MAX_WEAPONS] =
+{
+    0, 0x1, 0x1, 0x3, 0x1, 0x8 /* HANDTHROW */, 0x14 /* SHRINKER, +2 */, 0x1, 0x9, 0x1, 0x1, 0x11 /* SHRINKER-2, +2 */
+};
+
+unsigned long weaponfamily(short weapon)
+{
+    return (unsigned short)weapon < MAX_WEAPONS ? weapfam[weapon] : 0;
+}
+
+/* PS1: request (sprite priority) the absent tiles of a family, keep the resident ones in use */
+static void keepfamily(unsigned long f, int always)
+{
+    short t;
+
+    for(t = f&0xffff, f >>= 16; f; t++, f >>= 1)
+        if((f&1) && tilesizx[t] > 0 && tilesizy[t] > 0)
+            tex_keep(t,always);
+}
+
+static void requesttiles(short t, short n, short step)
+{
+    for(; n > 0; n--, t += step)
+        if(tilesizx[t] > 0 && tilesizy[t] > 0) tex_resident(t,1);
+}
+
+/* PS1: an impact effect is over before a CD read of its frames can finish: ask for those of the weapon in hand ahead of
+   time (ordinary requests: they age and are evicted like any tile) */
+static void requesteffects(short weapon)
+{
+    switch(weapon)
+    {
+        case RPG_WEAPON:
+        case DEVISTATOR_WEAPON:
+            requesttiles(RPG,7,1);
+            /* fall through */
+        case HANDBOMB_WEAPON:
+        case HANDREMOTE_WEAPON:
+        case TRIPBOMB_WEAPON:
+            requesttiles(EXPLOSION2,11,2);   /* every second frame: ANIMFAM look-ahead brings the rest */
+            break;
+        case PISTOL_WEAPON:
+        case CHAINGUN_WEAPON:
+        case SHOTGUN_WEAPON:
+            if(weapon == SHOTGUN_WEAPON) requesttiles(SHOTGUNSHELL,1,1);
+            else requesttiles(SHELL,2,1);
+            requesttiles(SHOTSPARK1,4,1);
+            requesttiles(SMALLSMOKE,4,1);
+            break;
+        case FREEZE_WEAPON:
+            requesttiles(FREEZEBLAST,1,1);
+            break;
+        case SHRINKER_WEAPON:
+            requesttiles(SHRINKSPARK,4,1);
+            break;
+    }
+}
+
+/* the tiles of family that are drawn at kickback_pic 0 */
+static unsigned long idlefamily(short weapon)
+{
+    return (unsigned short)weapon < MAX_WEAPONS ? weapfam[weapon] & (((unsigned long)weapidle[weapon]<<16) | 0xffff) : 0;
+}
+
+/* PS1: called every drawn frame (game.c displayrest, also for camera and map views): every tile displayweapon() may
+   need soon (running hand animations, the weapon, the idle pose of the one being lowered, the quick kick) */
+void keepweapontiles(short snum)
+{
+    struct player_struct *p = &ps[snum];
+    static short fxweapon = -1;
+    static unsigned char fxframes;
+
+    if(tex_pressure())   /* the walls matter more: only what keeps the gun visible */
+    {
+        keepfamily(idlefamily(p->curr_weapon),1);
+        return;
+    }
+    if(p->knuckle_incs) keepfamily(TILEFAM(CRACKKNUCKLES,0x0f),0);
+    if(p->tipincs) keepfamily(TILEFAM(TIP,0x03),0);
+    if(p->access_incs) keepfamily(TILEFAM(HANDHOLDINGLASER,0x27),0);   /* +0..2 and HANDHOLDINGACCESS (= +5) */
+    if(p->fist_incs || sprite[p->i].xrepeat < 40) keepfamily(TILEFAM(FIST,0x01),0);
+    keepfamily(weaponfamily(p->curr_weapon),0);
+    keepfamily(idlefamily(p->last_weapon),0);   /* being lowered: only its idle pose */
+    keepfamily(weaponfamily(KNEE_WEAPON),0);
+
+    /* the effects: when the weapon is selected, then every 256 frames while the cache has room to spare */
+    if(p->curr_weapon != fxweapon) { fxweapon = p->curr_weapon; fxframes = 0; requesteffects(fxweapon); }
+    else if(!++fxframes && tex_evictable_pct() >= 8) requesteffects(fxweapon);
+}
+
+/* PS1: the tile that carries the weapon's pose at kickback_pic k > 0 (displayweapon()'s switch); -1 = no such tile */
+static short weaponposetile(long weapon,short k)
+{
+    static const char shotgun_pose[31] = {0,0,0,3,3,3,0,0,0,3,3,3,3,4,4,4,5,5,5,5,6,6,6,6,5,5,5,5,4,4,4};
+
+    switch(weapon)
+    {
+        case PISTOL_WEAPON:     return FIRSTGUN + (k < 3 ? k : k < 5 ? 0 : k < 10 ? 4 : 5);
+        case SHOTGUN_WEAPON:    return k < 31 ? SHOTGUN + shotgun_pose[k] : -1;
+        case CHAINGUN_WEAPON:   return CHAINGUN + 1 + (k < 8 ? k>>1 : 0);
+        case HANDBOMB_WEAPON:   return HANDTHROW + (k < 5 ? 0 : k < 12 ? 1 : 2);
+        case HANDREMOTE_WEAPON: return HANDREMOTE + (k == 3 ? 2 : k < 6 ? 1 : 0);
+        case DEVISTATOR_WEAPON: return DEVISTATOR + (k >= 4);
+        case TRIPBOMB_WEAPON:   return HANDHOLDINGLASER + (k>>2);
+        case FREEZE_WEAPON:     return FREEZE + 2;
+        case SHRINKER_WEAPON:   return SHRINKER + 1;
+        case GROW_WEAPON:       return SHRINKER - 1;
+    }
+    return -1;   /* KNEE: nothing is drawn when idle; RPG: the idle tile is the body */
+}
+
 void displayweapon(short snum)
 {
     long gun_pos, looking_arc, cw;
@@ -1293,7 +1430,7 @@ void displayweapon(short snum)
     char o,pal;
     signed char gs;
     struct player_struct *p;
-    short *kb;
+    short *kb, idlekb = 0;
 
     p = &ps[snum];
     kb = &p->kickback_pic;
@@ -1343,6 +1480,13 @@ void displayweapon(short snum)
                 looking_arc+250-gun_pos,KNEE,gs,o|4,pal);
         else myospal(weapon_xoffset+160-16-(p->look_ang>>1),
             looking_arc+214-gun_pos,KNEE+1,gs,o|4,pal);
+    }
+
+    /* PS1: the pose's tile is still streaming in: draw the idle pose instead, the gun never vanishes */
+    if(*kb > 0)
+    {
+        i = weaponposetile(cw,*kb);
+        if(i >= 0 && tilesizx[i] > 0 && !tex_resident(i,0)) kb = &idlekb;
     }
 
     if( sprite[p->i].xrepeat < 40 )

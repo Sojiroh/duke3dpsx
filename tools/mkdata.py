@@ -12,9 +12,11 @@ Pack layout (little-endian, every entry starts on a 2048-byte sector):
               TABLES    raw TABLES.DAT
               TILEIDX   per-tile index, MAXTILES * TILEREC (12 bytes):
                         u16 sizx, u16 sizy, u32 picanm, u16 piece0, u8 npieces, u8 flags
+                        (flags: 1 half-res copy, 2 sprite class; see build_tiles)
               PIECES    piece records (16 bytes): u16 tile, u8 w8?,... see TilePiece.pack
               TILEDATA  concatenated tile pixel data (row-major, even stride), sector aligned per piece
               PHGRP     per-level quarter-res placeholders of wall/floor tiles (see add_placeholders; index in data_index.h)
+              ANIMFAM   u16 pairs (first, last): tile ranges of the short-lived effect animations (see anim_ranges)
               <maps>    E1L1.MAP ... as-is
               GAME.CON etc. as-is
               <sounds>  (added by snd pipeline) ...
@@ -295,8 +297,90 @@ def sprite_extra_tiles(N, pn):
     return ex
 
 
-ALWAYS_RANK = -1      # HUD/font/weapon tiles cachegoodsprites() loads on every level
+ALWAYS_RANK = -1      # HUD/font/pistol tiles: first in every level group (a new game starts with the pistol)
 FAR_RANK = 1 << 20    # referenced only by sectors the portal graph cannot reach from the player start
+TAIL_RANK = FAR_RANK + 1   # + index in tail_anims(): tiles every level needs at run time but no map lists
+TAIL_MAX_SECTORS = 900     # per level; TILEDATA sectors are u16 (effect tiles are dropped first)
+ANIMFAM_MAX = 128          # pairs texcache.c holds
+
+# PS1: the pistol's idle/fire and reload frames (offsets from FIRSTGUN), ALWAYS_RANK
+PISTOL_FRAMES = (0, 1, 2, 4, 5, 6, 8)
+
+# PS1: first-person weapon / hand frames (player.c displayweapon() and the other rotatesprite hands) other than the
+# pistol's (ALWAYS_RANK): (names.h name, offsets).  player.c requests a whole family when its weapon is selected or
+# picked up (and premap.c preloads the family of the weapon held at level start), so a family must be one short seek
+# away and contiguous.
+FP_FAMILIES = (
+    ("KNEE", range(2)), ("SHOTGUN", range(7)), ("CHAINGUN", range(7)), ("RPGGUN", range(4)),
+    ("HANDTHROW", range(3)), ("HANDREMOTE", range(3)), ("SHRINKER", range(-2, 7)),   # also the expander
+    ("DEVISTATOR", range(2)), ("HANDHOLDINGLASER", range(4)), ("FREEZE", (0, 2, 3, 4, 5)),
+    ("FIST", range(1)), ("TIP", range(2)), ("HANDHOLDINGACCESS", range(1)), ("CRACKKNUCKLES", range(4)),
+)
+
+# PS1: sprites the game creates at run time on any level (spawn()/EGS()/shoot()/guts()/lotsof*() and the CON
+# spawn/shoot/debris/guts), most common first: (names.h name, frames, transient).  frames = consecutive tiles of one
+# animation (CON action, moveexplosions()/animatesprites() picnum offsets); picanm ranges are added on top.
+# transient = the sprite is gone within ~2 s (these become the ANIMFAM entry).
+EFFECT_ANIMS = (
+    ("SHOTSPARK1", 4, True), ("SMALLSMOKE", 4, True), ("BLOOD", 4, True), ("SHELL", 2, True), ("SHOTGUNSHELL", 1, True),
+    ("EXPLOSION2", 20, True), ("EXPLOSION2BOT", 20, True), ("RPG", 7, True),   # RPG: view angles
+    ("JIBS1", 4, True), ("JIBS2", 4, True), ("JIBS3", 4, True), ("JIBS4", 4, True), ("JIBS5", 4, True),
+    ("JIBS6", 8, True), ("HEADJIB1", 4, True), ("ARMJIB1", 4, True), ("LEGJIB1", 4, True),
+    ("BLOODPOOL", 1, False), ("BULLETHOLE", 1, False), ("BLOODSPLAT1", 1, False), ("BLOODSPLAT3", 1, False),
+    ("BLOODSPLAT2", 1, False), ("BLOODSPLAT4", 1, False),
+    ("GLASSPIECES", 3, True), ("SCRAP6", 8, True), ("SCRAP1", 4, True), ("SCRAP2", 4, True), ("SCRAP3", 4, True),
+    ("SCRAP4", 4, True), ("SCRAP5", 4, True),
+    ("WATERSPLASH2", 5, True), ("WATERBUBBLE", 2, True), ("WATERDRIP", 1, False), ("WATERDRIPSPLASH", 1, False),
+    ("TRANSPORTERSTAR", 6, True), ("TRANSPORTERBEAM", 4, True),
+    ("FIRELASER", 1, True), ("SPIT", 1, True), ("COOLEXPLOSION1", 20, True), ("SHRINKSPARK", 4, True),
+    ("GROWSPARK", 4, True), ("SHRINKEREXPLOSION", 4, True), ("FREEZEBLAST", 1, True), ("MORTER", 1, True),
+    ("HEAVYHBOMB", 1, False), ("TRIPBOMB", 1, False), ("LASERLINE", 1, False),
+    ("FOOTPRINTS", 1, False), ("FOOTPRINTS2", 1, False), ("FOOTPRINTS3", 1, False), ("FOOTPRINTS4", 1, False),
+    # CON `spawn`: what a killed enemy drops
+    ("FIRSTGUNSPRITE", 1, False), ("CHAINGUNSPRITE", 1, False), ("SHOTGUNSPRITE", 1, False), ("AMMO", 1, False),
+    ("BATTERYAMMO", 1, False), ("SHOTGUNAMMO", 1, False), ("SHIELD", 1, False), ("ATOMICHEALTH", 14, False),
+    ("BURNING", 14, True), ("BURNING2", 14, True),   # FIRE / FIRE2 are the same art
+    ("FORCERIPPLE", 8, True), ("MONEY", 1, False), ("MAIL", 1, False), ("PAPER", 1, False), ("FECES", 1, False),
+    ("STEAM", 5, False), ("LIZMANHEAD1", 4, True), ("LIZMANARM1", 4, True), ("LIZMANLEG1", 4, True),
+    ("DUKETORSO", 8, True), ("DUKEGUN", 8, True), ("DUKELEG", 8, True),
+)
+
+
+def tail_anims(tiles, tilepix, N):
+    """[(transient, sorted tiles)]: FP_FAMILIES, then EFFECT_ANIMS; a list index is the TAIL_RANK offset.  Only
+    single-piece tiles that exist (the keys of tilepix) are listed."""
+    out = [(False, sorted(N[name] + k for k in offs if N[name] + k in tilepix)) for name, offs in FP_FAMILIES]
+    for name, frames, transient in EFFECT_ANIMS:
+        if name not in N:
+            continue
+        anim = set(range(N[name], N[name] + frames))
+        for t in list(anim):
+            tl = tiles.get(t)
+            if tl is not None and tl.picanm & 63:
+                f = tl.picanm & 63
+                anim.update(range(t - f, t + 1) if (tl.picanm >> 6) & 3 == 3 else range(t, t + f + 1))
+        out.append((transient, sorted(t for t in anim if t in tilepix)))
+    return out
+
+
+def anim_ranges(anims):
+    """ANIMFAM pairs: the runs of at least two consecutive tiles of every transient animation."""
+    pairs = []
+    for transient, ts in anims:
+        if not transient:
+            continue
+        i = 0
+        while i < len(ts):
+            j = i
+            while j + 1 < len(ts) and ts[j + 1] == ts[j] + 1:
+                j += 1
+            if j > i:
+                pairs.append((ts[i], ts[j]))
+            i = j + 1
+    pairs.sort()
+    assert len(pairs) <= ANIMFAM_MAX, len(pairs)
+    assert all(a[1] < b[0] for a, b in zip(pairs, pairs[1:])), "ANIMFAM ranges overlap"
+    return pairs
 
 
 def sector_hops(board, N):
@@ -323,12 +407,14 @@ def sector_hops(board, N):
     return hop
 
 
-def level_tile_ranks(board, tiles, N):
+def level_tile_ranks(board, tiles, N, anims):
     """Single source of truth for a level's group: {tile: rank} for every tile the level can ask for (map
     picnums, their picanm animation ranges, cachespritenum() extras, tiles cachegoodsprites() loads each
-    level). rank = fewest portal/teleporter hops from the player start to a sector using the tile (walls, overwalls,
-    floor, ceiling, sprites); animation frames and cachespritenum() extras take the rank of their base tile;
-    the always-needed tiles get ALWAYS_RANK, tiles only used by unreachable sectors FAR_RANK."""
+    level, and the first-person / run-time effect tiles of tail_anims()). rank = fewest portal/teleporter hops from
+    the player start to a sector using the tile (walls, overwalls, floor, ceiling, sprites); animation frames and
+    cachespritenum() extras take the rank of their base tile; the always-needed tiles get ALWAYS_RANK, tiles only
+    used by unreachable sectors FAR_RANK.  A tail_anims() tile the map does not already rank gets TAIL_RANK + the
+    index of its animation, so each family/animation is one run at the end of the group."""
     hop = sector_hops(board, N)
     base = {}
 
@@ -348,10 +434,10 @@ def level_tile_ranks(board, tiles, N):
         use(sp[4], r)
         for t in sprite_extra_tiles(N, sp[4]):
             use(t, r)
-    # the pistol's idle/fire frames and the reload frames every level starts with (player.c displayweapon; premap.c
-    # cachegoodsprites() preloads the same list)
+    # the pistol's idle/fire frames and the reload frames a new game starts with (player.c weapfam[]; premap.c
+    # cachegoodsprites() preloads the family of the weapon in hand, the other families are in the group's tail)
     for t in [N["BOTTOMSTATUSBAR"], *range(N["STARTALPHANUM"], N["ENDALPHANUM"] + 1),
-              *(N["FIRSTGUN"] + k for k in (0, 1, 2, 4, 5, 6, 8))]:
+              *(N["FIRSTGUN"] + k for k in PISTOL_FRAMES)]:
         base[t] = ALWAYS_RANK
     out = {}
     for t, r in base.items():
@@ -363,22 +449,42 @@ def level_tile_ranks(board, tiles, N):
         if frames:
             for f in (range(t - frames, t + 1) if typ == 3 else range(t, t + frames + 1)):
                 out[f] = min(r, out.get(f, r))
+    for i, (_, ts) in enumerate(anims):
+        for t in ts:
+            out.setdefault(t, TAIL_RANK + i)
     return out
 
 
-def build_groups(g, tiles, tilepix, data, pack, N):
+def build_groups(g, tiles, tilepix, data, pack, N, anims):
     """Append per-level tile groups to the TILEDATA blob `data` (a bytearray) and add a TILEMAP_<MAP> entry
     for each map: records (u16 tile, u16 sector, u16 halfsector), sorted by tile, sectors relative to TILEDATA
     (so texcache needs no change). Disc order: full-res pieces first, then the half-res copies, each ordered
     by level_tile_ranks() (always-needed tiles, then by portal distance from the player start, then
     unreachable ones; ties by tile number), so the preload and the streaming read the nearest tiles first.
+    The tail of each part is the tail_anims() tiles the map does not rank itself: the first-person weapon/hand
+    families, then the run-time effect animations, each one contiguous; effect tiles are dropped from the end
+    if the tail would exceed TAIL_MAX_SECTORS.
     Multi-piece tiles stay global. Returns ({map: (first sector, sector count)}, {map: [wall/floor tiles of the level
     that have a quarter-res copy]})."""
     groups, phlists = {}, {}
+    added, dropped = [], 0
+
+    def sectors(t):
+        full, half, halfonly, _ = tilepix[t]
+        if halfonly:
+            return align(len(half)) // SECTOR
+        return (align(len(full)) + (align(len(half)) if half is not None else 0)) // SECTOR
+
     for name in g.names(".MAP"):
         board = G.parse_map(g.read(name))
-        rank = level_tile_ranks(board, tiles, N)
+        rank = level_tile_ranks(board, tiles, N, anims)
         ts = sorted((t for t in rank if t in tilepix), key=lambda t: (rank[t], t))   # nearest first, ties by tile number
+        cost = sum(sectors(t) for t in ts if rank[t] >= TAIL_RANK)
+        while cost > TAIL_MAX_SECTORS:
+            assert rank[ts[-1]] >= TAIL_RANK + len(FP_FAMILIES), "first-person tiles exceed TAIL_MAX_SECTORS"
+            cost -= sectors(ts.pop())
+            dropped += 1
+        added.append(cost)
         first = len(data) // SECTOR
         sect, half = {}, {}
         for t in ts:
@@ -397,7 +503,9 @@ def build_groups(g, tiles, tilepix, data, pack, N):
         mname = name[:-4]
         pack.add("TILEMAP_" + mname, recs)
         groups[mname] = (first, len(data) // SECTOR - first)
-        phlists[mname] = [t for t in sorted(ts) if tilepix[t][3] is not None]
+        phlists[mname] = [t for t in sorted(ts) if tilepix[t][3] is not None and rank[t] < TAIL_RANK]   # the map's own walls only
+    print("level groups: +%d sectors per level for first-person/effect tiles (max %d)%s" %
+          (sum(added) // len(added), max(added), "; %d effect tiles dropped over all levels" % dropped if dropped else ""))
     return groups, phlists
 
 
@@ -804,7 +912,8 @@ def main():
     gsize = len(tiledata)
     # PS1: the level groups are appended to the TILEDATA blob (their sectors are relative to TILEDATA)
     N = load_names(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "game", "names.h"))
-    groups, phlists = build_groups(g, tiles, tilepix, tiledata, pack, N)
+    anims = tail_anims(tiles, tilepix, N)
+    groups, phlists = build_groups(g, tiles, tilepix, tiledata, pack, N, anims)
     phmap = add_placeholders(pack, tilepix, phlists)   # next to the TILEMAP_* entries (read just before it) and ahead of TILEDATA: a short seek
     pack.add("TILEDATA", tiledata)
     print("tile groups: %d maps, %.1f MB (global TILEDATA %.1f MB)" % (len(groups), (len(tiledata) - gsize) / 1e6, gsize / 1e6))
@@ -813,6 +922,10 @@ def main():
         pack.add(name, g.read(name))
     for name in ("GAME.CON", "USER.CON", "DEFS.CON", "LOOKUP.DAT"):
         pack.add(name, g.read(name))
+    # PS1: tile ranges of the short-lived effect animations (texcache.c queues the frames of a range together)
+    ranges = anim_ranges(anims)
+    pack.add("ANIMFAM", b"".join(struct.pack("<HH", a, b) for a, b in ranges))
+    print("ANIMFAM: %d effect animation ranges" % len(ranges))
     for name in g.names(".ANM"):
         pack.add(name, g.read(name))
     add_music(g, pack, sf2)

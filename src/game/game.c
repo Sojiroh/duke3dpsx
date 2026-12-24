@@ -817,104 +817,56 @@ short inventory(spritetype *s)
 }
 
 
+/* PS1: badguy() runs for most sprites several times a tic and again every frame, and -Os made
+ * its case list a compare chain. One bit per tile instead, built by the compiler from that list.
+ * BOSS4 lies past MAXTILES and is tested apart. */
+#define BG(n,w) ((n)/32 == (w) ? 1UL << ((n)&31) : 0UL)
+#define BGWORD(w) ( \
+    BG(SHARK,w) | BG(RECON,w) | BG(DRONE,w) | \
+    BG(LIZTROOPONTOILET,w) | BG(LIZTROOPJUSTSIT,w) | BG(LIZTROOPSTAYPUT,w) | BG(LIZTROOPSHOOT,w) | \
+    BG(LIZTROOPJETPACK,w) | BG(LIZTROOPDUCKING,w) | BG(LIZTROOPRUNNING,w) | BG(LIZTROOP,w) | \
+    BG(OCTABRAIN,w) | BG(COMMANDER,w) | BG(COMMANDERSTAYPUT,w) | BG(PIGCOP,w) | BG(EGG,w) | \
+    BG(PIGCOPSTAYPUT,w) | BG(PIGCOPDIVE,w) | BG(LIZMAN,w) | BG(LIZMANSPITTING,w) | \
+    BG(LIZMANFEEDING,w) | BG(LIZMANJUMP,w) | BG(ORGANTIC,w) | \
+    BG(BOSS1,w) | BG(BOSS2,w) | BG(BOSS3,w) | \
+    BG(GREENSLIME,w) | BG(GREENSLIME+1,w) | BG(GREENSLIME+2,w) | BG(GREENSLIME+3,w) | \
+    BG(GREENSLIME+4,w) | BG(GREENSLIME+5,w) | BG(GREENSLIME+6,w) | BG(GREENSLIME+7,w) | \
+    BG(RAT,w) | BG(ROTATEGUN,w) )
+#define BGWORD8(w) BGWORD(w), BGWORD((w)+1), BGWORD((w)+2), BGWORD((w)+3), \
+    BGWORD((w)+4), BGWORD((w)+5), BGWORD((w)+6), BGWORD((w)+7)
+
+static const unsigned long badguytiles[] = /* tiles 0..2815 */
+{
+    BGWORD8(0),  BGWORD8(8),  BGWORD8(16), BGWORD8(24), BGWORD8(32), BGWORD8(40),
+    BGWORD8(48), BGWORD8(56), BGWORD8(64), BGWORD8(72), BGWORD8(80)
+};
+
+static inline __attribute__((always_inline)) short isbadguytile(short pn)
+{
+    unsigned short u = pn;
+
+    if( u < (int)(sizeof(badguytiles)*8) )
+    {
+        if( badguytiles[u>>5] & (1UL << (u&31)) ) return 1;
+    }
+    else if( u == BOSS4 ) return 1;
+
+    return actortype[pn] != 0;
+}
+
+#undef BGWORD8
+#undef BGWORD
+#undef BG
+
 short badguy(spritetype *s)
 {
-
-    switch(s->picnum)
-    {
-            case SHARK:
-            case RECON:
-            case DRONE:
-            case LIZTROOPONTOILET:
-            case LIZTROOPJUSTSIT:
-            case LIZTROOPSTAYPUT:
-            case LIZTROOPSHOOT:
-            case LIZTROOPJETPACK:
-            case LIZTROOPDUCKING:
-            case LIZTROOPRUNNING:
-            case LIZTROOP:
-            case OCTABRAIN:
-            case COMMANDER:
-            case COMMANDERSTAYPUT:
-            case PIGCOP:
-            case EGG:
-            case PIGCOPSTAYPUT:
-            case PIGCOPDIVE:
-            case LIZMAN:
-            case LIZMANSPITTING:
-            case LIZMANFEEDING:
-            case LIZMANJUMP:
-            case ORGANTIC:
-            case BOSS1:
-            case BOSS2:
-            case BOSS3:
-            case BOSS4:
-            case GREENSLIME:
-            case GREENSLIME+1:
-            case GREENSLIME+2:
-            case GREENSLIME+3:
-            case GREENSLIME+4:
-            case GREENSLIME+5:
-            case GREENSLIME+6:
-            case GREENSLIME+7:
-            case RAT:
-            case ROTATEGUN:
-                return 1;
-    }
-    if( actortype[s->picnum] ) return 1;
-
-    return 0;
+    return isbadguytile(s->picnum);
 }
 
 
 short badguypic(short pn)
 {
-
-    switch(pn)
-    {
-            case SHARK:
-            case RECON:
-            case DRONE:
-            case LIZTROOPONTOILET:
-            case LIZTROOPJUSTSIT:
-            case LIZTROOPSTAYPUT:
-            case LIZTROOPSHOOT:
-            case LIZTROOPJETPACK:
-            case LIZTROOPDUCKING:
-            case LIZTROOPRUNNING:
-            case LIZTROOP:
-            case OCTABRAIN:
-            case COMMANDER:
-            case COMMANDERSTAYPUT:
-            case PIGCOP:
-            case EGG:
-            case PIGCOPSTAYPUT:
-            case PIGCOPDIVE:
-            case LIZMAN:
-            case LIZMANSPITTING:
-            case LIZMANFEEDING:
-            case LIZMANJUMP:
-            case ORGANTIC:
-            case BOSS1:
-            case BOSS2:
-            case BOSS3:
-            case BOSS4:
-            case GREENSLIME:
-            case GREENSLIME+1:
-            case GREENSLIME+2:
-            case GREENSLIME+3:
-            case GREENSLIME+4:
-            case GREENSLIME+5:
-            case GREENSLIME+6:
-            case GREENSLIME+7:
-            case RAT:
-            case ROTATEGUN:
-                return 1;
-    }
-
-    if( actortype[pn] ) return 1;
-
-    return 0;
+    return isbadguytile(pn);
 }
 
 
@@ -2024,6 +1976,11 @@ void displayrest(long smoothratio)
         if (sector[i].lotag == 32767) continue;
         if (sector[i].ceilingz >= sector[i].floorz) continue;
         show2dsector[i>>3] |= (1<<(i&7));
+    }
+
+    {   /* PS1: VRAM residency of the weapon and effect tiles, also in camera and map views (player.c) */
+        extern void keepweapontiles(short snum);
+        keepweapontiles(screenpeek);
     }
 
     if(ud.camerasprite == -1)
@@ -4634,14 +4591,16 @@ short spawn( short j, short pn )
 void animatesprites(long x,long y,short a,long smoothratio)
 {
     short i, j, k, p, sect;
-    long l, t1,t3,t4;
+    long l, t3,t4;
     spritetype *s,*t;
+    struct weaponhit *h;
+    struct player_struct *vp = &ps[screenpeek]; /* PS1: screenpeek is fixed here; index ps[] once, not at every use */
 
-    for(j=0;j < spritesortcnt; j++)
+    /* PS1: walk tsprite[] by pointer in both loops; -Os multiplied j by 44 for every sprite */
+    for(j=0, t=tsprite; j < spritesortcnt; j++, t++)
     {
-        t = &tsprite[j];
         i = t->owner;
-        s = &sprite[t->owner];
+        s = &sprite[i];
 
         switch(t->picnum)
         {
@@ -4704,7 +4663,7 @@ void animatesprites(long x,long y,short a,long smoothratio)
             case GREENSLIME+7:
                 break;
             default:
-                if( ( (t->cstat&16) ) || ( badguy(t) && t->extra > 0) || t->statnum == 10)
+                if( ( (t->cstat&16) ) || ( isbadguytile(t->picnum) && t->extra > 0) || t->statnum == 10)
                     continue;
         }
 
@@ -4719,92 +4678,90 @@ void animatesprites(long x,long y,short a,long smoothratio)
     }
 
 
-    for(j=0;j < spritesortcnt; j++ )  //Between drawrooms() and drawmasks()
+    for(j=0, t=tsprite; j < spritesortcnt; j++, t++ )  //Between drawrooms() and drawmasks()
     {                             //is the perfect time to animate sprites
-        t = &tsprite[j];
         i = t->owner;
         s = &sprite[i];
+        h = &hittype[i];
 
-        switch(s->picnum)
+        if(s->picnum == SECTOREFFECTOR)
         {
-            case SECTOREFFECTOR:
-                if(t->lotag == 27 && ud.recstat == 1)
-                {
-                    t->picnum = 11+((totalclock>>3)&1);
-                    t->cstat |= 128;
-                }
-                else
-                    t->xrepeat = t->yrepeat = 0;
-                break;
-            case NATURALLIGHTNING:
-               t->shade = -127;
-               break;
-            case FEM1:
-            case FEM2:
-            case FEM3:
-            case FEM4:
-            case FEM5:
-            case FEM6:
-            case FEM7:
-            case FEM8:
-            case FEM9:
-            case FEM10:
-            case MAN:
-            case MAN2:
-            case WOMAN:
-            case NAKED1:
-            case PODFEM1:
-            case FEMMAG1:
-            case FEMMAG2:
-            case FEMPIC1:
-            case FEMPIC2:
-            case FEMPIC3:
-            case FEMPIC4:
-            case FEMPIC5:
-            case FEMPIC6:
-            case FEMPIC7:
-            case BLOODYPOLE:
-            case FEM6PAD:
-            case STATUE:
-            case STATUEFLASH:
-            case OOZ:
-            case OOZ2:
-            case WALLBLOOD1:
-            case WALLBLOOD2:
-            case WALLBLOOD3:
-            case WALLBLOOD4:
-            case WALLBLOOD5:
-            case WALLBLOOD7:
-            case WALLBLOOD8:
-            case SUSHIPLATE1:
-            case SUSHIPLATE2:
-            case SUSHIPLATE3:
-            case SUSHIPLATE4:
-            case FETUS:
-            case FETUSJIB:
-            case FETUSBROKE:
-            case HOTMEAT:
-            case FOODOBJECT16:
-            case DOLPHIN1:
-            case DOLPHIN2:
-            case TOUGHGAL:
-            case TAMPON:
-            case XXXSTACY:
-            case 4946:
-            case 4947:
-            case 693:
-            case 2254:
-            case 4560:
-            case 4561:
-            case 4562:
-            case 4498:
-            case 4957:
-                if(ud.lockout)
-                {
+            if(t->lotag == 27 && ud.recstat == 1)
+            {
+                t->picnum = 11+((totalclock>>3)&1);
+                t->cstat |= 128;
+            }
+            else
+                t->xrepeat = t->yrepeat = 0;
+        }
+        else if(s->picnum == NATURALLIGHTNING)
+            t->shade = -127;
+        else if(ud.lockout) /* PS1: these cases only act under the parental lock: skip their compare chain without it */
+            switch(s->picnum)
+            {
+                case FEM1:
+                case FEM2:
+                case FEM3:
+                case FEM4:
+                case FEM5:
+                case FEM6:
+                case FEM7:
+                case FEM8:
+                case FEM9:
+                case FEM10:
+                case MAN:
+                case MAN2:
+                case WOMAN:
+                case NAKED1:
+                case PODFEM1:
+                case FEMMAG1:
+                case FEMMAG2:
+                case FEMPIC1:
+                case FEMPIC2:
+                case FEMPIC3:
+                case FEMPIC4:
+                case FEMPIC5:
+                case FEMPIC6:
+                case FEMPIC7:
+                case BLOODYPOLE:
+                case FEM6PAD:
+                case STATUE:
+                case STATUEFLASH:
+                case OOZ:
+                case OOZ2:
+                case WALLBLOOD1:
+                case WALLBLOOD2:
+                case WALLBLOOD3:
+                case WALLBLOOD4:
+                case WALLBLOOD5:
+                case WALLBLOOD7:
+                case WALLBLOOD8:
+                case SUSHIPLATE1:
+                case SUSHIPLATE2:
+                case SUSHIPLATE3:
+                case SUSHIPLATE4:
+                case FETUS:
+                case FETUSJIB:
+                case FETUSBROKE:
+                case HOTMEAT:
+                case FOODOBJECT16:
+                case DOLPHIN1:
+                case DOLPHIN2:
+                case TOUGHGAL:
+                case TAMPON:
+                case XXXSTACY:
+                case 4946:
+                case 4947:
+                case 693:
+                case 2254:
+                case 4560:
+                case 4561:
+                case 4562:
+                case 4498:
+                case 4957:
                     t->xrepeat = t->yrepeat = 0;
                     continue;
-                }
-        }
+            }
 
         if( t->statnum == 99 ) continue;
         if( s->statnum != 1 && s->picnum == APLAYER && ps[s->yvel].newowner == -1 && s->owner >= 0 )
@@ -4816,13 +4773,13 @@ void animatesprites(long x,long y,short a,long smoothratio)
         }
         else if( ( s->statnum == 0 && s->picnum != CRANEPOLE) || s->statnum == 10 || s->statnum == 6 || s->statnum == 4 || s->statnum == 5 || s->statnum == 1 )
         {
-            t->x -= mulscale16(65536-smoothratio,s->x-hittype[i].bposx);
-            t->y -= mulscale16(65536-smoothratio,s->y-hittype[i].bposy);
-            t->z -= mulscale16(65536-smoothratio,s->z-hittype[i].bposz);
+            t->x -= mulscale16(65536-smoothratio,s->x-h->bposx);
+            t->y -= mulscale16(65536-smoothratio,s->y-h->bposy);
+            t->z -= mulscale16(65536-smoothratio,s->z-h->bposz);
         }
 
         sect = s->sectnum;
-        t1 = T2;t3 = T4;t4 = T5;
+        t3 = h->temp_data[3];t4 = h->temp_data[4];
 
         switch(s->picnum)
         {
@@ -4858,15 +4815,15 @@ void animatesprites(long x,long y,short a,long smoothratio)
 
                     sqa =
                         getangle(
-                            sprite[s->owner].x-ps[screenpeek].posx,
-                            sprite[s->owner].y-ps[screenpeek].posy);
+                            sprite[s->owner].x-vp->posx,
+                            sprite[s->owner].y-vp->posy);
                     sqb =
                         getangle(
                             sprite[s->owner].x-t->x,
                             sprite[s->owner].y-t->y);
 
                     if( klabs(getincangle(sqa,sqb)) > 512 )
-                        if( ldist(&sprite[s->owner],t) < ldist(&sprite[ps[screenpeek].i],&sprite[s->owner]) )
+                        if( ldist(&sprite[s->owner],t) < ldist(&sprite[vp->i],&sprite[s->owner]) )
                             t->xrepeat = t->yrepeat = 0;
                 }
                 continue;
@@ -5015,7 +4972,7 @@ void animatesprites(long x,long y,short a,long smoothratio)
                     else t->cstat &= ~4;
 
                     if(sector[t->sectnum].lotag == 2) k += 1795-1405;
-                    else if( (hittype[i].floorz-s->z) > (64<<8) ) k += 60;
+                    else if( (h->floorz-s->z) > (64<<8) ) k += 60;
 
                     t->picnum += k;
                     t->pal = ps[p].palookup;
@@ -5035,7 +4992,6 @@ void animatesprites(long x,long y,short a,long smoothratio)
                 {
                     t4 = *(actorscrptr[APLAYER]+1);
                     t3 = 0;
-                    t1 = *(actorscrptr[APLAYER]+2);
                 }
 
                 if(ud.camerasprite == -1 && ps[p].newowner == -1)
@@ -5054,8 +5010,8 @@ void animatesprites(long x,long y,short a,long smoothratio)
 
                 if(s->owner == -1) continue;
 
-                if( t->z > hittype[i].floorz && t->xrepeat < 32 )
-                    t->z = hittype[i].floorz;
+                if( t->z > h->floorz && t->xrepeat < 32 )
+                    t->z = h->floorz;
 
                 break;
 
@@ -5095,7 +5051,7 @@ void animatesprites(long x,long y,short a,long smoothratio)
             case SCRAP6+6:
             case SCRAP6+7:
 
-                if(hittype[i].picnum == BLIMP && t->picnum == SCRAP1 && s->yvel >= 0)
+                if(h->picnum == BLIMP && t->picnum == SCRAP1 && s->yvel >= 0)
                     t->picnum = s->yvel;
                 else t->picnum += T1;
                 t->shade -= 6;
@@ -5174,20 +5130,20 @@ void animatesprites(long x,long y,short a,long smoothratio)
                 if(l > 0) while(tilesizx[t->picnum] == 0 && t->picnum > 0 )
                     t->picnum -= l;       //Hack, for actors
 
-                if( hittype[i].dispicnum >= 0)
-                    hittype[i].dispicnum = t->picnum;
+                if( h->dispicnum >= 0)
+                    h->dispicnum = t->picnum;
             }
             else if(display_mirror == 1)
                 t->cstat |= 4;
         }
 
-        if( s->statnum == 13 || badguy(s) || (s->picnum == APLAYER && s->owner >= 0) )
+        if( s->statnum == 13 || isbadguytile(s->picnum) || (s->picnum == APLAYER && s->owner >= 0) )
             if(t->statnum != 99 && s->picnum != EXPLOSION2 && s->picnum != HANGLIGHT && s->picnum != DOMELITE)
                 if(s->picnum != HOTMEAT)
         {
-            if( hittype[i].dispicnum < 0 )
+            if( h->dispicnum < 0 )
             {
-                hittype[i].dispicnum++;
+                h->dispicnum++;
                 continue;
             }
             else if( ud.shadows && spritesortcnt < (MAXSPRITESONSCREEN-2))
@@ -5197,10 +5153,10 @@ void animatesprites(long x,long y,short a,long smoothratio)
                 if( (sector[sect].lotag&0xff) > 2 || s->statnum == 4 || s->statnum == 5 || s->picnum == DRONE || s->picnum == COMMANDER )
                     daz = sector[sect].floorz;
                 else
-                    daz = hittype[i].floorz;
+                    daz = h->floorz;
 
                 if( (s->z-daz) < (8<<8) )
-                    if( ps[screenpeek].posz < daz )
+                    if( vp->posz < daz )
                 {
                     memcpy((spritetype *)&tsprite[spritesortcnt],(spritetype *)t,sizeof(spritetype));
 
@@ -5223,7 +5179,7 @@ void animatesprites(long x,long y,short a,long smoothratio)
                 }
             }
 
-            if( ps[screenpeek].heat_amount > 0 && ps[screenpeek].heat_on )
+            if( vp->heat_amount > 0 && vp->heat_on )
             {
                 t->pal = 6;
                 t->shade = 0;
@@ -5236,7 +5192,7 @@ void animatesprites(long x,long y,short a,long smoothratio)
             case LASERLINE:
                 if(sector[t->sectnum].lotag == 2) t->pal = 8;
                 t->z = sprite[s->owner].z-(3<<8);
-                if(lasermode == 2 && ps[screenpeek].heat_on == 0 )
+                if(lasermode == 2 && vp->heat_on == 0 )
                     t->yrepeat = 0;
             case EXPLOSION2:
             case EXPLOSION2BOT:
@@ -5251,7 +5207,7 @@ void animatesprites(long x,long y,short a,long smoothratio)
             case FLOORFLAME:
                 if(t->picnum == EXPLOSION2)
                 {
-                    ps[screenpeek].visibility = -127;
+                    vp->visibility = -127;
                     lastvisinc = totalclock+32;
                     restorepalette = 1;
                 }
@@ -5285,7 +5241,7 @@ void animatesprites(long x,long y,short a,long smoothratio)
                 break;
 
             case WATERSPLASH2:
-                t->picnum = WATERSPLASH2+t1;
+                t->picnum = WATERSPLASH2+h->temp_data[1];
                 break;
             case REACTOR2:
                 t->picnum = s->picnum + T3;
@@ -5331,7 +5287,7 @@ void animatesprites(long x,long y,short a,long smoothratio)
                 break;
         }
 
-        hittype[i].dispicnum = t->picnum;
+        h->dispicnum = t->picnum;
         if(sector[t->sectnum].floorpicnum == MIRROR)
             t->xrepeat = t->yrepeat = 0;
     }
@@ -6683,11 +6639,28 @@ int duke_main(void)
                         {&ps[0],sizeof(ps[0])},{&randomseed,sizeof(randomseed)},
                         {headspritesect,sizeof(headspritesect)},{headspritestat,sizeof(headspritestat)},
                         {nextspritesect,sizeof(nextspritesect)},{nextspritestat,sizeof(nextspritestat)} };
+                    /* PS1: pointers stored in the state (CON script addresses in hittype[].temp_data, ps[].palette) move
+                       with the link layout: script addresses are hashed as offsets into script[] and the palette
+                       pointer is skipped, so builds with different code sizes give the same CRC for the same state */
                     for(k=0;k<(int)(sizeof(rg)/sizeof(rg[0]));k++)
                         for(q=(const unsigned char *)rg[k].p,m=0;m<rg[k].n;m++)
                         {
                             int b;
-                            c ^= q[m];
+                            unsigned char v = q[m];
+                            if( rg[k].p == (const void *)hittype )
+                            {
+                                long o = m%(long)sizeof(hittype[0]) - (long)__builtin_offsetof(struct weaponhit,temp_data);
+                                if( o >= 0 )
+                                {
+                                    unsigned long w = (unsigned long)hittype[m/(long)sizeof(hittype[0])].temp_data[o>>2];
+                                    if( w >= (unsigned long)&script[0] && w < (unsigned long)&script[MAXSCRIPTSIZE] )
+                                        v = (unsigned char)((w-(unsigned long)&script[0])>>((o&3)<<3));
+                                }
+                            }
+                            else if( rg[k].p == (const void *)&ps[0] && m >= (long)__builtin_offsetof(struct player_struct,palette) &&
+                                     m < (long)(__builtin_offsetof(struct player_struct,palette)+sizeof(char *)) )
+                                v = 0;
+                            c ^= v;
                             for(b=0;b<8;b++) c = (c>>1) ^ (0xEDB88320UL & -(c&1));
                         }
                     dbg("TICBENCH tics=%ld ticks=%ld crc=%08lX\n",tb_n,tb_ticks,~c);
