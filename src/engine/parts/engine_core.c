@@ -144,8 +144,9 @@ void scansector (short sectnum)
 	walltype *wal, *wal2;
 	spritetype *spr;
 	long i, xs, ys, xp, yp, x1, y1, x2, y2, xp1, yp1, xp2, yp2, templong;
-	short z, zz, startwall, endwall, numscansbefore, scanfirst, bunchfrst;
-	short nextsectnum;
+	/* PS1: word-sized indices (all values fit a short): no sign-extension pair at every use */
+	long z, zz, startwall, endwall, numscansbefore, scanfirst, bunchfrst;
+	long nextsectnum;
 	/* PS1: the per-frame constants and the running counters live in locals (the globals cannot stay in
 	   registers across the array stores); the arrays themselves are written at the same points as before */
 	long px = globalposx, py = globalposy, cg = cosglobalang, sg = singlobalang;
@@ -171,8 +172,11 @@ void scansector (short sectnum)
 				xs = spr->x-px; ys = spr->y-py;
 				if ((spr->cstat&48) || (xs*cg+ys*sg > 0))
 				{
-					copybufbyte(spr,&tsprite[spritesortcnt],sizeof(spritetype));
-					tsprite[spritesortcnt++].owner = z;
+					/* PS1: word-aligned struct copy inline, not the byte-buffer helper */
+					long n = spritesortcnt;
+					tsprite[n] = *spr;
+					tsprite[n].owner = z;
+					spritesortcnt = n+1;
 				}
 			}
 		}
@@ -186,21 +190,22 @@ void scansector (short sectnum)
 		endwall = startwall + sector[sectnum].wallnum;
 		scanfirst = nsc;
 		prevp2 = -1;
+		x2 = y2 = xp2 = yp2 = 0;   /* carried from wall to wall below; never read at the first one */
 		for(z=startwall,wal=&wall[z];z<endwall;z++,wal++)
 		{
 			long p2z = wal->point2;
-			int haveprev = (prevp2 == z) && (z != startwall);   /* wall z-1 of this loop ends where this one starts: xp1/yp1 = previous xp2/yp2 */
+			int haveprev = (prevp2 == z);   /* wall z-1 of this loop ends where this one starts: x1/y1/xp1/yp1 = previous x2/y2/xp2/yp2 (prevp2 is -1 at the first wall) */
 			nextsectnum = wal->nextsector;
 
 			wal2 = &wall[p2z];
 			prevp2 = p2z;
+			if (haveprev) { x1 = x2; y1 = y2; }
+			else { x1 = wal->x-px; y1 = wal->y-py; }
 			x2 = wal2->x-px; y2 = wal2->y-py;
-			if (!haveprev) { x1 = wal->x-px; y1 = wal->y-py; }
 
 			if ((nextsectnum >= 0) && ((wal->cstat&32) == 0))
 				if ((gotsector[nextsectnum>>3]&(1<<(nextsectnum&7))) == 0)
 				{
-					if (haveprev) { x1 = wal->x-px; y1 = wal->y-py; }
 					templong = x1*y2-x2*y1;
 					if (((unsigned)templong+262144) < 524288)
 						if (mulscale5(templong,templong) <= (x2-x1)*(x2-x1)+(y2-y1)*(y2-y1))
@@ -1288,16 +1293,6 @@ void drawsprite (long snum)
 		if (startdm > 32767) startdm = 32767;
 		if (startum >= startdm) return;
 
-		if ((cstat&4) == 0)
-		{
-			linuminc = divscale24(xspan,xsiz);
-			linum = mulscale8((lx<<8)-x1,linuminc);
-		}
-		else
-		{
-			linuminc = -divscale24(xspan,xsiz);
-			linum = mulscale8((lx<<8)-x2,linuminc);
-		}
 		if ((cstat&8) > 0)
 		{
 			yinc = -yinc;
@@ -1385,6 +1380,17 @@ void drawsprite (long snum)
 			globalzd = (((globalposz-z2)*globalyscale)<<8);
 		}
 
+		/* PS1: the 64-bit divide for the texture step only after the occlusion tests (hidden sprites skip it) */
+		if ((cstat&4) == 0)
+		{
+			linuminc = divscale24(xspan,xsiz);
+			linum = mulscale8((lx<<8)-x1,linuminc);
+		}
+		else
+		{
+			linuminc = -divscale24(xspan,xsiz);
+			linum = mulscale8((lx<<8)-x2,linuminc);
+		}
 		qinterpolatedown16(&lwall[lx],rx-lx+1,linum,linuminc);
 		clearbuf(&swall[lx],rx-lx+1,mulscale19(yp,xdimscale));
 
@@ -2883,7 +2889,7 @@ long clipmove (long *x, long *y, long *z, short *sectnum,
 	long x1, y1, x2, y2, cx, cy, rad, xmin, ymin, xmax, ymax, daz, daz2;
 	long bsz, dax, day, xoff, yoff, xspan, yspan, cosang, sinang, tilenum;
 	long xrepeat, yrepeat, gx, gy, dx, dy, dasprclipmask, dawalclipmask;
-	long hitwall, cnt, clipyou;
+	long hitwall, cnt, clipyou, px, py, pz;
 
 	if (((xvect|yvect) == 0) || (*sectnum < 0)) return(0);
 	retval = 0;
@@ -2910,6 +2916,9 @@ long clipmove (long *x, long *y, long *z, short *sectnum,
 
 	clipsectorlist[0] = (*sectnum);
 	clipsectcnt = 0; clipsectnum = 1;
+	/* PS1: the position does not change while the clip lines are collected, but the compiler must reload it
+	   through x/y/z after every clipit[] store */
+	px = *x; py = *y; pz = *z;
 	do
 	{
 		dasect = clipsectorlist[clipsectcnt++];
@@ -2926,7 +2935,7 @@ long clipmove (long *x, long *y, long *z, short *sectnum,
 			x1 = wal->x; y1 = wal->y; x2 = wal2->x; y2 = wal2->y;
 
 			dx = x2-x1; dy = y2-y1;
-			if (dx*((*y)-y1) < ((*x)-x1)*dy) continue;  //If wall's not facing you
+			if (dx*(py-y1) < (px-x1)*dy) continue;  //If wall's not facing you
 
 			if (dx > 0) dax = dx*(ymin-y1); else dax = dx*(ymax-y1);
 			if (dy > 0) day = dy*(xmax-x1); else day = dy*(xmin-x1);
@@ -2936,22 +2945,25 @@ long clipmove (long *x, long *y, long *z, short *sectnum,
 			if ((wal->nextsector < 0) || (wal->cstat&dawalclipmask)) clipyou = 1;
 			else if (editstatus == 0)
 			{
-				if (rintersect(*x,*y,0,gx,gy,0,x1,y1,x2,y2,&dax,&day,&daz) == 0)
-					dax = *x, day = *y;
+				sec2 = &sector[wal->nextsector];
+				/* PS1: the crossing point (rintersect: six multiplies and a 64-bit divide) only matters to a
+				   slope; without one getflorz/ceilzofslope ignore dax,day */
+				if ((sec->floorstat|sec->ceilingstat|sec2->floorstat|sec2->ceilingstat)&2)
+					if (rintersect(px,py,0,gx,gy,0,x1,y1,x2,y2,&dax,&day,&daz) == 0)
+						dax = px, day = py;
 				daz = getflorzofslope((short)dasect,dax,day);
 				daz2 = getflorzofslope(wal->nextsector,dax,day);
 
-				sec2 = &sector[wal->nextsector];
 				if (daz2 < daz-(1<<8))
 					if ((sec2->floorstat&1) == 0)
-						if ((*z) >= daz2-(flordist-1)) clipyou = 1;
+						if (pz >= daz2-(flordist-1)) clipyou = 1;
 				if (clipyou == 0)
 				{
 					daz = getceilzofslope((short)dasect,dax,day);
 					daz2 = getceilzofslope(wal->nextsector,dax,day);
 					if (daz2 > daz+(1<<8))
 						if ((sec2->ceilingstat&1) == 0)
-							if ((*z) <= daz2+(ceildist-1)) clipyou = 1;
+							if (pz <= daz2+(ceildist-1)) clipyou = 1;
 				}
 			}
 
@@ -2991,7 +3003,7 @@ long clipmove (long *x, long *y, long *z, short *sectnum,
 						k = ((tilesizy[spr->picnum]*spr->yrepeat)<<2);
 						if (cstat&128) daz = spr->z+(k>>1); else daz = spr->z;
 						if (picanm[spr->picnum]&0x00ff0000) daz -= ((long)((signed char)((picanm[spr->picnum]>>16)&255))*spr->yrepeat<<2);
-						if (((*z) < daz+ceildist) && ((*z) > daz-k-flordist))
+						if ((pz < daz+ceildist) && (pz > daz-k-flordist))
 						{
 							bsz = (spr->clipdist<<2)+walldist; if (gx < 0) bsz = -bsz;
 							addclipline(x1-bsz,y1-bsz,x1-bsz,y1+bsz,(short)j+49152);
@@ -3006,7 +3018,7 @@ long clipmove (long *x, long *y, long *z, short *sectnum,
 					if (picanm[spr->picnum]&0x00ff0000) daz -= ((long)((signed char)((picanm[spr->picnum]>>16)&255))*spr->yrepeat<<2);
 					daz2 = daz-k;
 					daz += ceildist; daz2 -= flordist;
-					if (((*z) < daz) && ((*z) > daz2))
+					if ((pz < daz) && (pz > daz2))
 					{
 							//These lines get the 2 points of the rotated sprite
 							//Given: (x1, y1) starts out as the center point
@@ -3023,7 +3035,7 @@ long clipmove (long *x, long *y, long *z, short *sectnum,
 							dax = mulscale14(sintable[(spr->ang+256+512)&2047],walldist);
 							day = mulscale14(sintable[(spr->ang+256)&2047],walldist);
 
-							if ((x1-(*x))*(y2-(*y)) >= (x2-(*x))*(y1-(*y)))   //Front
+							if ((x1-px)*(y2-py) >= (x2-px)*(y1-py))   //Front
 							{
 								addclipline(x1+dax,y1+day,x2+day,y2-dax,(short)j+49152);
 							}
@@ -3034,9 +3046,9 @@ long clipmove (long *x, long *y, long *z, short *sectnum,
 							}
 
 								//Side blocker
-							if ((x2-x1)*((*x)-x1) + (y2-y1)*((*y)-y1) < 0)
+							if ((x2-x1)*(px-x1) + (y2-y1)*(py-y1) < 0)
 								{ addclipline(x1-day,y1+dax,x1+dax,y1+day,(short)j+49152); }
-							else if ((x1-x2)*((*x)-x2) + (y1-y2)*((*y)-y2) < 0)
+							else if ((x1-x2)*(px-x2) + (y1-y2)*(py-y2) < 0)
 								{ addclipline(x2+day,y2-dax,x2-dax,y2-day,(short)j+49152); }
 						}
 					}
@@ -3044,10 +3056,10 @@ long clipmove (long *x, long *y, long *z, short *sectnum,
 				case 32:
 					daz = spr->z+ceildist;
 					daz2 = spr->z-flordist;
-					if (((*z) < daz) && ((*z) > daz2))
+					if ((pz < daz) && (pz > daz2))
 					{
 						if ((cstat&64) != 0)
-							if (((*z) > spr->z) == ((cstat&8)==0)) continue;
+							if ((pz > spr->z) == ((cstat&8)==0)) continue;
 
 						tilenum = spr->picnum;
 						xoff = (long)((signed char)((picanm[tilenum]>>8)&255))+((long)spr->xoffset);
@@ -3073,23 +3085,23 @@ long clipmove (long *x, long *y, long *z, short *sectnum,
 						dax = mulscale14(sintable[(spr->ang-256+512)&2047],walldist);
 						day = mulscale14(sintable[(spr->ang-256)&2047],walldist);
 
-						if ((rxi[0]-(*x))*(ryi[1]-(*y)) < (rxi[1]-(*x))*(ryi[0]-(*y)))
+						if ((rxi[0]-px)*(ryi[1]-py) < (rxi[1]-px)*(ryi[0]-py))
 						{
 							if (clipinsideboxline(cx,cy,rxi[1],ryi[1],rxi[0],ryi[0],rad) != 0)
 								addclipline(rxi[1]-day,ryi[1]+dax,rxi[0]+dax,ryi[0]+day,(short)j+49152);
 						}
-						else if ((rxi[2]-(*x))*(ryi[3]-(*y)) < (rxi[3]-(*x))*(ryi[2]-(*y)))
+						else if ((rxi[2]-px)*(ryi[3]-py) < (rxi[3]-px)*(ryi[2]-py))
 						{
 							if (clipinsideboxline(cx,cy,rxi[3],ryi[3],rxi[2],ryi[2],rad) != 0)
 								addclipline(rxi[3]+day,ryi[3]-dax,rxi[2]-dax,ryi[2]-day,(short)j+49152);
 						}
 
-						if ((rxi[1]-(*x))*(ryi[2]-(*y)) < (rxi[2]-(*x))*(ryi[1]-(*y)))
+						if ((rxi[1]-px)*(ryi[2]-py) < (rxi[2]-px)*(ryi[1]-py))
 						{
 							if (clipinsideboxline(cx,cy,rxi[2],ryi[2],rxi[1],ryi[1],rad) != 0)
 								addclipline(rxi[2]-dax,ryi[2]-day,rxi[1]-day,ryi[1]+dax,(short)j+49152);
 						}
-						else if ((rxi[3]-(*x))*(ryi[0]-(*y)) < (rxi[0]-(*x))*(ryi[3]-(*y)))
+						else if ((rxi[3]-px)*(ryi[0]-py) < (rxi[0]-px)*(ryi[3]-py))
 						{
 							if (clipinsideboxline(cx,cy,rxi[0],ryi[0],rxi[3],ryi[3],rad) != 0)
 								addclipline(rxi[0]+dax,ryi[0]+day,rxi[3]+day,ryi[3]-dax,(short)j+49152);
@@ -3430,9 +3442,9 @@ void getzrange(long x, long y, long z, short sectnum,
 			 long walldist, unsigned long cliptype)
 {
 	sectortype *sec;
-	walltype *wal, *wal2;
+	walltype *wal, *wal2, *walend;
 	spritetype *spr;
-	long clipsectcnt, startwall, endwall, tilenum, xoff, yoff, dax, day;
+	long clipsectcnt, nsect, edit, tilenum, xoff, yoff, dax, day;
 	long xmin, ymin, xmax, ymax, i, j, k, l, daz, daz2, dx, dy;
 	long x1, y1, x2, y2, x3, y3, x4, y4, ang, cosang, sinang;
 	long xspan, yspan, xrepeat, yrepeat, dasprclipmask, dawalclipmask;
@@ -3458,13 +3470,16 @@ void getzrange(long x, long y, long z, short sectnum,
 	dasprclipmask = (cliptype>>16);
 
 	clipsectorlist[0] = sectnum;
-	clipsectcnt = 0; clipsectnum = 1;
+	clipsectcnt = 0; nsect = 1;
+	/* PS1: the list length and editstatus in registers (the short stores into clipsectorlist[] force reloads of
+	   the globals); clipsectnum is written back after the walk */
+	edit = editstatus;
 
 	do  //Collect sectors inside your square first
 	{
 		sec = &sector[clipsectorlist[clipsectcnt]];
-		startwall = sec->wallptr; endwall = startwall + sec->wallnum;
-		for(j=startwall,wal=&wall[startwall];j<endwall;j++,wal++)
+		wal = &wall[sec->wallptr];
+		for(walend=wal+sec->wallnum;wal<walend;wal++)
 		{
 			k = wal->nextsector;
 			if (k >= 0)
@@ -3485,14 +3500,14 @@ void getzrange(long x, long y, long z, short sectnum,
 
 				if (wal->cstat&dawalclipmask) continue;
 				sec = &sector[k];
-				if (editstatus == 0)
+				if (edit == 0)
 				{
 					if (((sec->ceilingstat&1) == 0) && (z <= sec->ceilingz+(3<<8))) continue;
 					if (((sec->floorstat&1) == 0) && (z >= sec->floorz-(3<<8))) continue;
 				}
 
-				for(i=clipsectnum-1;i>=0;i--) if (clipsectorlist[i] == k) break;
-				if (i < 0) clipsectorlist[clipsectnum++] = k;
+				for(i=nsect-1;i>=0;i--) if (clipsectorlist[i] == k) break;
+				if (i < 0) clipsectorlist[nsect++] = k;
 
 				if ((x1 < xmin+MAXCLIPDIST) && (x2 < xmin+MAXCLIPDIST)) continue;
 				if ((x1 > xmax-MAXCLIPDIST) && (x2 > xmax-MAXCLIPDIST)) continue;
@@ -3509,9 +3524,10 @@ void getzrange(long x, long y, long z, short sectnum,
 			}
 		}
 		clipsectcnt++;
-	} while (clipsectcnt < clipsectnum);
+	} while (clipsectcnt < nsect);
+	clipsectnum = nsect;
 
-	for(i=0;i<clipsectnum;i++)
+	for(i=0;i<nsect;i++)
 	{
 		for(j=headspritesect[clipsectorlist[i]];j>=0;j=nextspritesect[j])
 		{

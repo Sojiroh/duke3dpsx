@@ -22,8 +22,10 @@
    is written into a GPU primitive (or draw area / offset) goes through one of these two macros, so that
    neighbouring quads keep sharing exact endpoints.  SCR_X: logical 320-space pixel; SCR_X3D: 3D column index
    (the column engine runs at xdimen = width * REND_COLS / 320 columns, 256 / REND_COLS physical pixels each). */
-#define SCR_X(x)   (((x) * FB_W) / SCREEN_W)
 #define SCR_X3D(x) (((x) * FB_W) / REND_COLS)
+_Static_assert(FB_W * 5 == SCREEN_W * 4, "SCR_X ratio");
+/* PS1: x * FB_W / SCREEN_W = x * 4 / 5 (truncating) by reciprocal multiply: GCC emits a 36-cycle div for it */
+static inline int SCR_X(int x) { int n = x * 4; return (int)(((long long)n * 0x66666667) >> 33) - (n >> 31); }
 
 typedef struct { short x, y; int u, v; unsigned char c; } QV;  /* u,v unwrapped texels; c brightness 0..128 */
 
@@ -67,7 +69,7 @@ static void set_draw_offset(int x, int y)
 
 static void rend_setview(void) {}
 static void rend_begin_frame(void) { set_draw_offset(windowx1, windowy1); }
-static inline void rend_2d(void) { set_draw_offset(0, 0); }
+static inline void rend_2d(void) { if (cur_offx | cur_offy) set_draw_offset(0, 0); }   /* PS1: no call when already there (every HUD glyph) */
 
 #ifdef PS1_PRIMHASH
 /* PS1 debug: FNV hash of every primitive written by the emit_quad family (pad bytes masked); printed for each 30th frame */
@@ -193,7 +195,7 @@ static inline int floor_base(int a, int b)
 
 /* PS1: the 3D emitters stop PRIM_RESERVE bytes before the end of the primitive buffer so that the 2D
    overlay emitted after the 3D pass (weapon, HUD, menus via rotatesprite, and the tint) always fits. */
-static inline int prim_3d_full(void) { return !rend_in_2d && (prim_end - prim_cur) < PRIM_RESERVE; }
+static inline int prim_3d_full(void) { return (prim_end - prim_cur) < PRIM_RESERVE && !rend_in_2d; }   /* PS1: rend_in_2d is only loaded when nearly full */
 
 /* PS1: primitives are written with whole-word stores (colour + code, xy, uv + clut/tpage); the unused pad
    bytes are zero.  QV starts with the GPU's own xy word (short x, y). */
@@ -591,8 +593,8 @@ static inline int wall_v(long vince, long y)
 	if (s >= 32) r = hi;
 	else if ((unsigned long)((hi >> (s - 1)) + 1) > 1) return hi < 0 ? -(1 << 28) : (1 << 28);   /* beyond 32 bits after the shift: clamps */
 	else r = (long)(((unsigned long)hi << (32 - s)) | ((unsigned long)v >> s));
-	if (r > (1 << 28)) r = (1 << 28);
-	if (r < -(1 << 28)) r = -(1 << 28);
+	/* PS1: one compare for the in-range case of the clamp to [-2^28, 2^28] */
+	if ((unsigned long)r + (1u << 28) > (2u << 28)) r = r < 0 ? -(1 << 28) : (1 << 28);
 	return (int)r;
 }
 
@@ -660,41 +662,43 @@ static inline long strip_fit(const short *top, const short *bot, long x2, long x
 #define WTOP(w) ((int)((w) & 0xFFFF))
 #define WBOT(w) ((int)(w) >> 16)
 
-static inline __attribute__((always_inline)) unsigned wclip_col(int t0, int b0, int ct, int cb, int yd, const int ext_t, const int ext_b)
+/* PS1: et / eb = rows the top / bottom edge may run past the boundary (EDGE_EXT or 0).  The limits are folded once
+   (ct >= 0, cb <= yd), so the extended edge is a single max / min and needs no flag test; t is never negative. */
+static inline __attribute__((always_inline)) unsigned wclip_col(int t0, int b0, int ct, int cb, int yd, const int et, const int eb)
 {
-	int t = t0, b = b0;
-	if (t < ct) t = ct;
-	if (b > cb) b = cb;
-	if (t < 0) t = 0;
-	if (b > yd) b = yd;
+	int t, b;
+	if (ct < 0) ct = 0;
+	if (cb > yd) cb = yd;
+	t = t0 > ct ? t0 : ct;
+	b = b0 < cb ? b0 : cb;
 	if (t < b) {   /* PS1: run past the boundary into the free rows (see EDGE_EXT) */
-		if (ext_t) { int e = t0 - EDGE_EXT; if (e < ct) e = ct; if (e < 0) e = 0; if (e < t) t = e; }
-		if (ext_b) { int e = b0 + EDGE_EXT; if (e > cb) e = cb; if (e > yd) e = yd; if (e > b) b = e; }
+		t = t0 - et > ct ? t0 - et : ct;
+		b = b0 + eb < cb ? b0 + eb : cb;
 	}
-	return ((unsigned)b << 16) + (unsigned)(t & 0xFFFF);
+	return ((unsigned)b << 16) + (unsigned)t;
 }
 
 /* clip columns [x1, x2] of uwal/dwal against clipT/clipB (rows shifted down by off) into tb[] */
 static inline __attribute__((always_inline)) void wclip_run(unsigned *tb, const short *pu, const short *pd, const short *cT, const short *cB,
-	long cnt, int off, int yd, const int ext_t, const int ext_b)
+	long cnt, int off, int yd, const int et, const int eb)
 {
 	unsigned *pw = tb;
 	/* paired 32-bit loads need the four sources to share their 4-byte alignment */
 	if (((((unsigned long)pu ^ (unsigned long)pd) | ((unsigned long)pu ^ (unsigned long)cT) | ((unsigned long)pu ^ (unsigned long)cB)) & 2) == 0) {
 		if ((unsigned long)pu & 2) {
-			*pw++ = wclip_col(*pu++, *pd++, *cT++ - off, *cB++ - off, yd, ext_t, ext_b);
+			*pw++ = wclip_col(*pu++, *pd++, *cT++ - off, *cB++ - off, yd, et, eb);
 			cnt--;
 		}
 		while (cnt >= 2) {
 			unsigned a = *(const u32a *)pu, b = *(const u32a *)pd, c = *(const u32a *)cT, d = *(const u32a *)cB;
 			pu += 2; pd += 2; cT += 2; cB += 2;
-			pw[0] = wclip_col((short)a, (short)b, (short)c - off, (short)d - off, yd, ext_t, ext_b);
-			pw[1] = wclip_col((int)a >> 16, (int)b >> 16, ((int)c >> 16) - off, ((int)d >> 16) - off, yd, ext_t, ext_b);
+			pw[0] = wclip_col((short)a, (short)b, (short)c - off, (short)d - off, yd, et, eb);
+			pw[1] = wclip_col((int)a >> 16, (int)b >> 16, ((int)c >> 16) - off, ((int)d >> 16) - off, yd, et, eb);
 			pw += 2; cnt -= 2;
 		}
 	}
 	while (cnt > 0) {
-		*pw++ = wclip_col(*pu++, *pd++, *cT++ - off, *cB++ - off, yd, ext_t, ext_b);
+		*pw++ = wclip_col(*pu++, *pd++, *cT++ - off, *cB++ - off, yd, et, eb);
 		cnt--;
 	}
 }
@@ -744,6 +748,57 @@ static inline long wstrip_fit(const unsigned *tb, long x2, long xa, long xb, int
 	}
 }
 
+/* PS1: a sprite / masked wall is one image with no guard texels around it, its far vertices sit on the exclusive
+   edge (u == w, v == h) and the GPU samples at coordinate + 0.5: a pixel less than half a texel inside that edge reads
+   the VRAM next to the tile.  Pull such a vertex in by one stored texel.  Sides sampled exactly (top, x-flipped left)
+   always; the bottom / right side only when it is magnified about 2x or more (or the bottom edge is slanted: its
+   pixels come arbitrarily close).  Quads spanning several periods (repeating masked walls) are left alone.
+   A sprite (unlike a masked wall) never repeats, but its far vertices can lie outside the image (the extrapolated
+   right edge; rows past the bottom, many texels when a thin tile like a laser beam is minified), which emit_quad
+   would split and wrap, each piece ending on the tile edge: its vertices are first clamped into the image. */
+static __attribute__((noinline)) void sprite_edge_clamp(const TexRef *ref, QV *q, int sprite)
+{
+	int sh = ref->shift, tw = ref->tw, th = ref->th, multi = ref->npieces > 1;
+	int wf = multi ? tw : ref->w << sh, hf = multi ? th : ref->h << sh;   /* stored size in full-resolution texels */
+	int u0, u1, vmin, vmax, period, lim, i;
+
+	vmin = vmax = q[0].v;
+	for (i = 1; i < 4; i++) { if (q[i].v < vmin) vmin = q[i].v; if (q[i].v > vmax) vmax = q[i].v; }
+	for (period = 1; period < th; period <<= 1) ;
+	if (sprite) {
+		/* period base of the image: the middle of the quad; if it overshoots the image by more than a period, its
+		   top vertex is the one inside (highest v when y-flipped) */
+		int pb = vmax - vmin <= period ? (vmin + vmax) >> 1 : q[0].v > q[2].v ? vmax - (period >> 2) - 1 : vmin + (period >> 2);
+		pb &= ~(period - 1);
+		lim = pb + hf;
+		for (i = 0; i < 4; i++) {
+			if (q[i].u < 0) q[i].u = 0;
+			if (q[i].u > wf) q[i].u = wf;
+			if (q[i].v < pb) q[i].v = pb;
+			if (q[i].v > lim) q[i].v = lim;
+		}
+		if (vmax > lim) vmax = lim;
+	} else
+		lim = (((vmin + vmax) >> 1) & ~(period - 1)) + hf;   /* same period base as emit_quad_slow */
+
+	u0 = q[0].u; u1 = q[1].u;
+	if (u0 >= wf && u0 <= tw) q[0].u = q[2].u = wf - 1;
+	else if (u1 >= wf && u1 <= tw + (tw >> 2) && (unsigned)u0 < (unsigned)wf && q[1].x - q[0].x + 1 >= 2 * ((wf - u0) >> sh))
+		q[1].u = q[3].u = wf - 1;
+
+	if (!sprite && vmax - vmin > period + (period >> 2)) return;
+	if (vmax < lim) return;
+	if (q[0].v >= lim) q[0].v = lim - 1;
+	if (q[1].v >= lim) q[1].v = lim - 1;
+	if (q[2].v < lim && q[3].v < lim) return;
+	if (q[2].y == q[3].y) {
+		int rows = q[2].y - min(q[0].y, q[1].y), texels = (lim - max(q[0].v, q[1].v)) >> sh;
+		if (rows + 1 < 2 * texels) return;
+	}
+	if (q[2].v >= lim) q[2].v = lim - 1;
+	if (q[3].v >= lim) q[3].v = lim - 1;
+}
+
 /* mode: 0 solid (clip umost/dmost), 1 masked (clip view window), 2 translucent masked */
 static void wall_spans(long x1, long x2, short *uwal, short *dwal, long *swal, long *lwal, int mode)
 {
@@ -771,8 +826,8 @@ static void wall_spans(long x1, long x2, short *uwal, short *dwal, long *swal, l
 	if (mode == 0) { clipT = umost; clipB = dmost; }
 	else { clipT = &startumost[windowx1]; clipB = &startdmost[windowx1]; }
 	/* PS1: edges that border rows not drawn yet: bottom of an upper wall / ceiling sky, top of a lower wall / floor sky */
-	ext_b = (mode == 0) && (dwal == dwall || dwal == uplc);
-	ext_t = (mode == 0) && (uwal == uwall || uwal == dplc);
+	ext_b = (mode == 0) && (dwal == dwall || dwal == uplc) ? EDGE_EXT : 0;
+	ext_t = (mode == 0) && (uwal == uwall || uwal == dplc) ? EDGE_EXT : 0;
 
 	{
 		const short *pu = uwal + x1, *pd = dwal + x1, *cT = clipT + x1, *cB = clipB + x1;
@@ -800,7 +855,8 @@ static void wall_spans(long x1, long x2, short *uwal, short *dwal, long *swal, l
 			/* columns are merged while 4 * swn <= 5 * swa and 5 * swn >= 4 * swa, i.e. lo <= swn <= hi */
 			long hi = (swa * 5) >> 2, lo;
 			unsigned span;
-			if (swa > 0) lo = (swa * 4 + 4) / 5; else lo = -((-swa * 4) / 5);
+			/* PS1: swa > 0 is the usual case: divide by 5 with a reciprocal multiply instead of the 36-cycle div */
+			if (swa > 0) lo = (long)(((unsigned long long)((unsigned long)swa * 4 + 4) * 0xCCCCCCCDu) >> 34); else lo = -((-swa * 4) / 5);
 			span = (unsigned)(hi - lo);
 			if (hi < lo || swa > 0x0FFFFFFF || swa < -0x0FFFFFFF) xlim = xa;
 			else {
@@ -851,6 +907,8 @@ static void wall_spans(long x1, long x2, short *uwal, short *dwal, long *swal, l
 			q[1].u = q[3].u = ur; q[1].v = wall_v(vinceR, topR); q[3].v = wall_v(vinceR, botR);
 			q[1].c = q[3].c = wall_bright(swr);
 			pur = ur; pv1 = q[1].v; pv3 = q[3].v; pc1 = q[1].c;
+			/* after pur / pv1 / pv3: the next strip starts from the unclamped edge (sprites have no orientation bits, masked walls do) */
+			if (mode != 0) sprite_edge_clamp(&ref, q, !globalorientation);
 			emit_single_v = (mode != 0); emit_quad(&ref, clut, q, trans, 1, 0); emit_single_v = 0;
 		} else {   /* mode 0 */
 			if (swr <= 0) swr = swa;
@@ -948,12 +1006,35 @@ static inline void plane_vertex(QV *q, long sx, int y, long rr, int c, long ca, 
 	q->v = uv_fin(pv + (long long)globalypanning, pm_ybits, pm_ylim);
 }
 
+/* PS1: a floor sprite is one image too, but its cells reach (and at polygon corners pass) the image edges and its
+   mapping is rotated, so no screen side can be tested: keep every vertex one stored texel inside the far edges.
+   Copies the cell (the vertices are shared with the neighbouring cells). */
+static __attribute__((noinline)) void floorsprite_emit(const TexRef *ref, u16 clut, const QV *q, int trans)
+{
+	int sh = ref->shift, tw = ref->tw, th = ref->th, multi = ref->npieces > 1;
+	int wf = multi ? tw : ref->w << sh, hf = multi ? th : ref->h << sh;
+	int pu, pv, i;
+	QV c[4];
+
+	pu = floordiv((q[0].u + q[1].u + q[2].u + q[3].u) >> 2, tw) * tw;   /* image the cell lies in (repeats every tile, as in emit_quad_slow) */
+	pv = floordiv((q[0].v + q[1].v + q[2].v + q[3].v) >> 2, th) * th;
+	for (i = 0; i < 4; i++) {
+		c[i] = q[i];
+		if (c[i].u < pu) c[i].u = pu;
+		if (c[i].u >= pu + wf) c[i].u = pu + wf - 1;
+		if (c[i].v < pv) c[i].v = pv;
+		if (c[i].v >= pv + hf) c[i].v = pv + hf - 1;
+	}
+	emit_quad(ref, clut, c, trans, 1, 0);
+}
+
 /* emit one cell given its four corners (TL,TR,BL,BR already evaluated) */
 static inline void plane_emit(const TexRef *ref, int have, u16 clut, const QV *q, int trans)
 {
 	if ((q[0].y >= q[2].y) && (q[1].y >= q[3].y)) return;
-	if (have) emit_quad(ref, clut, q, trans, 1, 0);
-	else emit_flat(q, tileavg[globalpicnum], trans);
+	if (!have) emit_flat(q, tileavg[globalpicnum], trans);
+	else if (pm_mode == PM_FLOORSPRITE) floorsprite_emit(ref, clut, q, trans);
+	else emit_quad(ref, clut, q, trans, 1, 0);
 }
 
 /* Adjacent strips share their edge column: the right-edge vertices of one strip are the left-edge
@@ -1394,6 +1475,16 @@ void grouscan(long dax1, long dax2, long sectnum, char dastat)
 
 /* ---- 2D: rotatesprite --------------------------------------------------- */
 
+/* PS1: mulscale16 without the 64-bit multiply when a is a whole number (HUD coordinates and zooms are): same low word */
+static inline long mulscale16_whole(long a, long b)
+{
+	if (!(a & 0xFFFF)) return (long)((unsigned long)(a >> 16) * (unsigned long)b);
+	return mulscale16(a, b);
+}
+
+/* PS1: scale(a, b, 320), which is a itself for b == 320 (full-width view): no 64-bit multiply and divide */
+static inline long scale_320(long a, long b) { return b == 320 ? a : scale(a, b, 320); }
+
 static void set_cliprect(long cx1, long cy1, long cx2, long cy2)
 {
 	DR_AREA *p = prim_alloc(sizeof(DR_AREA));
@@ -1433,26 +1524,28 @@ static void dorotatesprite(long sx, long sy, long z, short a, short picnum, sign
 		if ((dastat&8) == 0)
 		{
 			x = xdimenscale;   //= scale(xdimen,yxaspect,320);
-			sx = ((cx1+cx2+2)<<15)+scale(sx-(320<<15),scale(xdimen,320,REND_COLS),320);
-			sy = ((cy1+cy2+2)<<15)+mulscale16(sy-(200<<15),x);
+			sx = ((cx1+cx2+2)<<15)+scale_320(sx-(320<<15),scale(xdimen,320,REND_COLS));
+			sy = ((cy1+cy2+2)<<15)+mulscale16_whole(sy-(200<<15),x);
 		}
 		else
 		{
 			  //If not clipping to startmosts, & auto-scaling on, as a
 			  //hard-coded bonus, scale to full screen instead
-			x = scale(xdim,scale(yxaspect,REND_COLS,320),320);
-			sx = (xdim<<15)+32768+scale(sx-(320<<15),xdim,320);
-			sy = (ydim<<15)+32768+mulscale16(sy-(200<<15),x);
+			x = scale_320(scale(yxaspect,REND_COLS,320),xdim);   /* = scale(xdim,...,320) */
+			sx = (xdim<<15)+32768+scale_320(sx-(320<<15),xdim);
+			sy = (ydim<<15)+32768+mulscale16_whole(sy-(200<<15),x);
 		}
-		z = mulscale16(z,x);
+		z = mulscale16_whole(z,x);
 	}
 
-	xv = mulscale14(cosang,z);
-	yv = mulscale14(sinang,z);
+	/* PS1: unrotated (nearly every HUD draw) needs none of the rotation multiplies */
+	xv = (cosang == 16384) ? z : mulscale14(cosang,z);
+	yv = sinang ? mulscale14(sinang,z) : 0;
 	if (((dastat&2) != 0) || ((dastat&8) == 0)) //Don't aspect unscaled perms
 	{
-		xv2 = mulscale16(xv,scale(xyaspect,320,REND_COLS));
-		yv2 = mulscale16(yv,scale(xyaspect,320,REND_COLS));
+		long asp = scale(xyaspect,320,REND_COLS);
+		xv2 = mulscale16(xv,asp);
+		yv2 = yv ? mulscale16(yv,asp) : 0;
 	}
 	else
 	{
@@ -1460,17 +1553,33 @@ static void dorotatesprite(long sx, long sy, long z, short a, short picnum, sign
 		yv2 = yv;
 	}
 
-	py[0] = sy - (yv*xoff + xv*yoff);
-	py[1] = py[0] + yv*xsiz;
-	py[3] = py[0] + xv*ysiz;
-	py[2] = py[1]+py[3]-py[0];
+	if (!yv)   /* PS1: axis-aligned: all cross terms are zero */
+	{
+		py[0] = py[1] = sy - xv*yoff;
+		py[2] = py[3] = py[0] + xv*ysiz;
+	}
+	else
+	{
+		py[0] = sy - (yv*xoff + xv*yoff);
+		py[1] = py[0] + yv*xsiz;
+		py[3] = py[0] + xv*ysiz;
+		py[2] = py[1]+py[3]-py[0];
+	}
 	i = (cy1<<16); if ((py[0]<i) && (py[1]<i) && (py[2]<i) && (py[3]<i)) return;
 	i = (cy2<<16); if ((py[0]>i) && (py[1]>i) && (py[2]>i) && (py[3]>i)) return;
 
-	px[0] = sx - (xv2*xoff - yv2*yoff);
-	px[1] = px[0] + xv2*xsiz;
-	px[3] = px[0] - yv2*ysiz;
-	px[2] = px[1]+px[3]-px[0];
+	if (!yv)
+	{
+		px[0] = px[3] = sx - xv2*xoff;
+		px[1] = px[2] = px[0] + xv2*xsiz;
+	}
+	else
+	{
+		px[0] = sx - (xv2*xoff - yv2*yoff);
+		px[1] = px[0] + xv2*xsiz;
+		px[3] = px[0] - yv2*ysiz;
+		px[2] = px[1]+px[3]-px[0];
+	}
 	i = (cx1<<16); if ((px[0]<i) && (px[1]<i) && (px[2]<i) && (px[3]<i)) return;
 	i = (cx2<<16); if ((px[0]>i) && (px[1]>i) && (px[2]>i) && (px[3]>i)) return;
 

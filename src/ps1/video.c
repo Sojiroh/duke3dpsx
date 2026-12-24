@@ -4,9 +4,9 @@
 
 /* PS1: 72 KB per buffer: the level sweep (tools/tour.py) found views that filled 56 KB and dropped 3D quads
    (E2L3 102, E3L3 57, E3L11 46, E2L9 14); the worst view now uses 50 KB.  Builds with the sampling profiler get
-   64 KB: its histogram (sprof.c) needs the RAM. */
+   60 KB (the worst view plus the 6 KB 2D reserve still fit): its histogram (sprof.c) needs the RAM. */
 #if defined(PS1_PROF) && !defined(PS1_NOSPROF)
-#define PRIMBUF_SIZE (64 * 1024)
+#define PRIMBUF_SIZE (60 * 1024)
 #else
 #define PRIMBUF_SIZE (72 * 1024)
 #endif

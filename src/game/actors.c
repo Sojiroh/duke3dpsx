@@ -62,25 +62,44 @@ void stopinterpolation(long *posptr)
 		}
 }
 
+/* PS1: CPU time. One bit per entry that dointerpolations changed, so restoreinterpolations only puts those back
+   (the list is not edited and only the game logic writes bakipos[] otherwise, neither while a frame is drawn) */
+static unsigned long movedipos[(MAXINTERPOLATIONS+31)>>5];
+static long movediposwords;
+
 void dointerpolations(long smoothratio)       //Stick at beginning of drawscreen
 {
-	long i, j, odelta, ndelta;
+	long i, j, w, delta, d, v, *p;
+	unsigned long bits;
 
-	ndelta = 0; j = 0;
-	for(i=numinterpolations-1;i>=0;i--)
+	delta = 0; j = 0;
+	movediposwords = (numinterpolations+31)>>5;
+	i = numinterpolations-1;
+	for(w=movediposwords-1;w>=0;w--)
 	{
-		bakipos[i] = *curipos[i];
-		odelta = ndelta; ndelta = (*curipos[i])-oldipos[i];
-		if (odelta != ndelta) j = mulscale16(ndelta,smoothratio);
-		*curipos[i] = oldipos[i]+j;
+		bits = 0;
+		for(;i>=(w<<5);i--)
+		{
+			p = curipos[i]; v = *p;
+			d = v-oldipos[i];
+			if (d == 0) continue; /* PS1: did not move: *p already is oldipos[i]+0, nothing to save or restore */
+			bakipos[i] = v;
+			if (d != delta) { delta = d; j = mulscale16(d,smoothratio); }
+			*p = v-d+j;
+			bits |= 1UL<<(i&31);
+		}
+		movedipos[w] = bits;
 	}
 }
 
 void restoreinterpolations()  //Stick at end of drawscreen
 {
-	long i;
+	long i, w;
+	unsigned long bits;
 
-	for(i=numinterpolations-1;i>=0;i--) *curipos[i] = bakipos[i];
+	for(w=movediposwords-1;w>=0;w--)
+		for(bits=movedipos[w],i=w<<5;bits;bits>>=1,i++)
+			if (bits&1) *curipos[i] = bakipos[i];
 }
 
 long ceilingspace(short sectnum)
@@ -902,9 +921,22 @@ static int pointinmap(long x, long y, short sn)
 
 void movefta(void)
 {
-    long x, px, py, sx, sy;
-    short i, j, p, psect, ssect, nexti;
+    long x, px, py, sx, sy, ox = 0, oy = 0, oz = 0;
+    short i, j, p, psect, nexti, sh, solo;
     spritetype *s;
+    sectortype *sc;
+
+    /* PS1: CPU time. With one player findplayer always answers myconnectindex, and nothing in this loop moves the
+       player or changes their health: sum the distance inline, and skip the whole (then effect-free) loop when dead */
+    solo = ud.multimode < 2;
+    p = myconnectindex;
+    if(solo)
+    {
+        if(sprite[ps[p].i].extra <= 0) return;
+        ox = ps[p].oposx;
+        oy = ps[p].oposy;
+        oz = ps[p].oposz+(28<<8);
+    }
 
     i = headspritestat[2];
     while(i >= 0)
@@ -912,81 +944,90 @@ void movefta(void)
         nexti = nextspritestat[i];
 
         s = &sprite[i];
-        p = findplayer(s,&x);
-
-        ssect = psect = s->sectnum;
-
-        if(sprite[ps[p].i].extra > 0 )
+        if(solo)
         {
-            if( x < 30000 )
+            x = klabs(ox-s->x);
+            if(x < 30000) /* PS1: otherwise the sum is out of range whatever y and z add, and only that is used */
+                x += klabs(oy-s->y) + (klabs(oz-s->z)>>4);
+        }
+        else
+        {
+            p = findplayer(s,&x);
+            if(sprite[ps[p].i].extra <= 0)
             {
-                hittype[i].timetosleep++;
-                if( hittype[i].timetosleep >= (x>>8) )
-                {
-                    if(badguy(s))
-                    {
-                        px = ps[p].oposx+64-(TRAND&127);
-                        py = ps[p].oposy+64-(TRAND&127);
-                        /* PS1: only "is the point inside any sector" is used (updatesector never fails if one
-                           contains it, and the second call with the same point gave the same answer): try the
-                           player's sector and its neighbours before the all-sector search */
-                        if( !pointinmap(px,py,ps[p].cursectnum) )
-                        {
-                            updatesector(px,py,&psect);
-                            if(psect == -1)
-                            {
-                                i = nexti;
-                                continue;
-                            }
-                        }
-                        sx = s->x+64-(TRAND&127);
-                        sy = s->y+64-(TRAND&127);
-                        j = cansee(sx,sy,s->z-(TRAND%(52<<8)),s->sectnum,px,py,ps[p].oposz-(TRAND%(32<<8)),ps[p].cursectnum);
-                    }
-                    else
-                        j = cansee(s->x,s->y,s->z-((TRAND&31)<<8),s->sectnum,ps[p].oposx,ps[p].oposy,ps[p].oposz-((TRAND&31)<<8),ps[p].cursectnum);
-
-       //             j = 1;
-
-                    if(j) switch(s->picnum)
-                    {
-                        case RUBBERCAN:
-                        case EXPLODINGBARREL:
-                        case WOODENHORSE:
-                        case HORSEONSIDE:
-                        case CANWITHSOMETHING:
-                        case CANWITHSOMETHING2:
-                        case CANWITHSOMETHING3:
-                        case CANWITHSOMETHING4:
-                        case FIREBARREL:
-                        case FIREVASE:
-                        case NUKEBARREL:
-                        case NUKEBARRELDENTED:
-                        case NUKEBARRELLEAKED:
-                        case TRIPBOMB:
-                            if (sector[s->sectnum].ceilingstat&1)
-                                s->shade = sector[s->sectnum].ceilingshade;
-                            else s->shade = sector[s->sectnum].floorshade;
-
-                            hittype[i].timetosleep = 0;
-                            changespritestat(i,6);
-                            break;
-                        default:
-                            hittype[i].timetosleep = 0;
-                            check_fta_sounds(i);
-                            changespritestat(i,1);
-                            break;
-                    }
-                    else hittype[i].timetosleep = 0;
-                }
-            }
-            if( badguy( s ) )
-            {
-                if (sector[s->sectnum].ceilingstat&1)
-                    s->shade = sector[s->sectnum].ceilingshade;
-                else s->shade = sector[s->sectnum].floorshade;
+                i = nexti;
+                continue;
             }
         }
+
+        if( x < 30000 )
+        {
+            hittype[i].timetosleep++;
+            if( hittype[i].timetosleep >= (x>>8) )
+            {
+                if(badguy(s))
+                {
+                    px = ps[p].oposx+64-(TRAND&127);
+                    py = ps[p].oposy+64-(TRAND&127);
+                    /* PS1: only "is the point inside any sector" is used (updatesector never fails if one
+                       contains it, and the second call with the same point gave the same answer): try the
+                       player's sector and its neighbours before the all-sector search */
+                    if( !pointinmap(px,py,ps[p].cursectnum) )
+                    {
+                        psect = s->sectnum;
+                        updatesector(px,py,&psect);
+                        if(psect == -1)
+                        {
+                            i = nexti;
+                            continue;
+                        }
+                    }
+                    sx = s->x+64-(TRAND&127);
+                    sy = s->y+64-(TRAND&127);
+                    j = cansee(sx,sy,s->z-(TRAND%(52<<8)),s->sectnum,px,py,ps[p].oposz-(TRAND%(32<<8)),ps[p].cursectnum);
+                }
+                else
+                    j = cansee(s->x,s->y,s->z-((TRAND&31)<<8),s->sectnum,ps[p].oposx,ps[p].oposy,ps[p].oposz-((TRAND&31)<<8),ps[p].cursectnum);
+
+   //             j = 1;
+
+                if(j) switch(s->picnum)
+                {
+                    case RUBBERCAN:
+                    case EXPLODINGBARREL:
+                    case WOODENHORSE:
+                    case HORSEONSIDE:
+                    case CANWITHSOMETHING:
+                    case CANWITHSOMETHING2:
+                    case CANWITHSOMETHING3:
+                    case CANWITHSOMETHING4:
+                    case FIREBARREL:
+                    case FIREVASE:
+                    case NUKEBARREL:
+                    case NUKEBARRELDENTED:
+                    case NUKEBARRELLEAKED:
+                    case TRIPBOMB:
+                        if (sector[s->sectnum].ceilingstat&1)
+                            s->shade = sector[s->sectnum].ceilingshade;
+                        else s->shade = sector[s->sectnum].floorshade;
+
+                        hittype[i].timetosleep = 0;
+                        changespritestat(i,6);
+                        break;
+                    default:
+                        hittype[i].timetosleep = 0;
+                        check_fta_sounds(i);
+                        changespritestat(i,1);
+                        break;
+                }
+                else hittype[i].timetosleep = 0;
+            }
+        }
+        /* PS1: badguy() is a pure lookup, so only call it when the shade write would change something */
+        sc = &sector[s->sectnum];
+        sh = (sc->ceilingstat&1) ? sc->ceilingshade : sc->floorshade;
+        if( s->shade != sh && badguy( s ) )
+            s->shade = sh;
         i = nexti;
     }
 }
@@ -5654,32 +5695,30 @@ void moveeffectors(void)   //STATNUM 3
                 sc->floorshade = t[1];
                 sc->ceilingshade = t[1];
 
-                wal = &wall[sc->wallptr];
-
-                for(x=sc->wallnum;x > 0; x--,wal++)
                 {
-                    if(j) wal->pal = (s->owner&0xff);
-                    else wal->pal = s->pal;
+                    /* PS1: CPU time. A byte store may alias anything, so pal and shade were reloaded for every
+                       wall and sprite; neither can change inside these loops */
+                    char pal = j ? (s->owner&0xff) : s->pal;
+                    signed char shade = t[0];
 
-                    if( wal->hitag != 1 )
-                    {
-                        wal->shade = t[0];
-                        if((wal->cstat&2) && wal->nextwall >= 0)
-                            wall[wal->nextwall].shade = wal->shade;
-                    }
-                }
+                    wal = &wall[sc->wallptr];
 
-                j = headspritesect[SECT];
-                while(j >= 0)
-                {
-                    if(sprite[j].cstat&16)
+                    for(x=sc->wallnum;x > 0; x--,wal++)
                     {
-                        if (sc->ceilingstat&1)
-                            sprite[j].shade = sc->ceilingshade;
-                        else sprite[j].shade = sc->floorshade;
+                        wal->pal = pal;
+
+                        if( wal->hitag != 1 )
+                        {
+                            wal->shade = shade;
+                            if((wal->cstat&2) && wal->nextwall >= 0)
+                                wall[wal->nextwall].shade = shade;
+                        }
                     }
 
-                    j = nextspritesect[j];
+                    shade = (sc->ceilingstat&1) ? sc->ceilingshade : sc->floorshade;
+                    for(j=headspritesect[SECT];j >= 0;j=nextspritesect[j])
+                        if(sprite[j].cstat&16)
+                            sprite[j].shade = shade;
                 }
 
                 if(t[4]) KILLIT(i);

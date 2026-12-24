@@ -33,8 +33,9 @@ static inline void *prim_alloc(int bytes)   /* NULL if the frame's primitive buf
 static inline void prim_chain(void *prim)   /* link a primitive whose tag word is already complete (addr = 0xffffff) */
 {
 	u32 a = (u32)prim;
-	*(u16 __attribute__((may_alias)) *)prim_tail = a;          /* tail->addr: low 24 bits of the tag word, no read-modify-write */
-	((u8 *)prim_tail)[2] = a >> 16;
+	u8 *t = (u8 *)prim_tail;                                   /* PS1: loaded once (the stores below could alias prim_tail, so it was reloaded for each) */
+	*(u16 __attribute__((may_alias)) *)t = a;                  /* tail->addr: low 24 bits of the tag word, no read-modify-write */
+	t[2] = a >> 16;
 	prim_tail = (u32 *)prim;
 }
 static inline void prim_link(void *prim)    /* append to this frame's draw list */
