@@ -94,7 +94,9 @@ Debug switches (set through `EXTRA_CFLAGS`):
   position override, god mode), `-DPS1_SAVETEST=<seconds>` (memory card round-trip test),
   `-DPS1_FREEZE=<tics>` (stops the world and the game clock that many tics after the level start: the same
   frame is redrawn for ever, used by `tools/framecheck.py`), `-DPS1_TICBENCH=<tics>` (runs that many game tics
-  without drawing and prints their cost and a CRC of the game state), `-DPS1_TOUR=1` (level sweep, see
+  without drawing and prints their cost and a CRC of the game state; script addresses stored in the state are
+  hashed as offsets, so builds with different code sizes give the same CRC for the same state),
+  `-DPS1_GIVEALL=1` (every level starts with all weapons and full ammo), `-DPS1_TOUR=1` (level sweep, see
   `tools/tour.py`), `-DPS1_TEXTRACE=<tile>` (texture cache events of one tile), and with `-DPS1_PROF`:
   `-DPS1_CDTEST=1` (CD self-test: the same sectors read with and without the stream mode must match),
   `-DPS1_CDCRC=1` (CRC of every synchronous read), `-DPS1_NOSTREAM=1` (loading without the stream mode);
@@ -264,12 +266,16 @@ Menus and screens:
     needed HUD/font/weapon tiles, then by hop count of the nearest sector using the tile: one hop per
     portal `nextsector` link or SE 7 teleporter jump, animation frames and `cachespritenum()` extras
     inheriting their base tile's hop count, tiles used only by unreachable sectors last; ties by
-    tile number), so the preload and the streaming read the nearest tiles first. The
+    tile number), so the preload and the streaming read the nearest tiles first. The group ends with
+    the tiles every level needs at run time but no map lists: the first-person weapon and hand frames
+    (one contiguous run per weapon) and the sprites the game spawns (explosions, sparks, smoke, blood,
+    jibs, shells, projectiles, dropped items; one run per animation). The
     `TILEMAP_<MAP>` pack entry lists `(u16 tile, u16 sector, u16 halfsector)` records sorted by
     tile, sectors relative to
     `TILEDATA`. `loadpics_group()` (engine.c, called from `enterlevel()` and `loadplayer()`) re-reads
     `TILEIDX` and overlays the records, so streaming and the preload read one disc area per level
-    instead of seeking over the 20 MB of tiles. Costs about 70 MB of disc space (`DUKE.DAT` ~99 MB).
+    instead of seeking over the 20 MB of tiles. Costs about 82 MB of disc space (`DUKE.DAT` ~123 MB).
+    The `ANIMFAM` pack entry lists the tile ranges of the short-lived effect animations (see Textures).
   - `grp.py` reads GRP archives. `spuadpcm.py` encodes SPU-ADPCM. `mkmusic.py` converts music.
   - `emu.py` runs the headless emulator test harness.
   - `viewer/viewer_main.c` is the engine viewer used with `DUKE_VIEWER=ON`.
@@ -377,6 +383,8 @@ Regression and measurement tools built on the harness:
   the level sweep uses 50 KB) so that the weapon, HUD, menus
   and the tint always fit; dropped 3D quads are counted (`PROF tex:` line under `-DPS1_PROF`).
   Non-power-of-2 tiles that repeat are split exactly at the texture period, so they tile seamlessly.
+  Sprite quads are kept one texel inside their tile at magnified or flipped edges, so a sprite never
+  shows a row of the tile stored next to it in VRAM.
 - **Textures**: a VRAM tile cache (x 256..1023, 12 pages of 256x256) streams tiles from `DUKE.DAT`
   on the CD. Wall/floor tiles live in power-of-two blocks (they repeat through the GPU texture window);
   sprite-class tiles are packed on shelves, which halves their VRAM waste. Misses are served in
@@ -389,7 +397,17 @@ Regression and measurement tools built on the harness:
   half-resolution copies are used only when the recent working set (tiles used in the last 120
   frames, plus locked tiles) fills more than 60% of the cache. A sprite whose next animation frame is
   still streaming keeps showing its last resident frame; in-game HUD/weapon draws never block on the
-  CD, multi-piece tiles stream asynchronously too, and nothing in the play loop issues a blocking CD
+  CD. So that a weapon's first shot is drawn, all frames of a weapon are requested the moment it is
+  selected or picked up (about 0.7 s before it can fire; one or two CD reads) and stay resident while it
+  is held, as do the quick-kick frames; the weapon in hand at a level start or in a loaded save is part
+  of the level preload; the impact effects of the weapon in hand (explosion, sparks, smoke, shells,
+  projectile) are requested with it; while a frame is still loading the weapon is drawn in its idle pose
+  instead of vanishing. When the first frame of a short effect animation is requested, the following
+  frames are read ahead with it (`ANIMFAM`). When the cache is oversubscribed (it has to evict tiles drawn
+  in the last two seconds) the walls come first: the weapon frames are no longer held and the read-ahead
+  stops until the pressure is over, and the weapon loads its frames on demand meanwhile. Multi-piece tiles
+  stream asynchronously too, and nothing in
+  the play loop issues a blocking CD
   read: music is held in RAM for the whole song, each level's sound effects are precached from a
   contiguous per-level group (`SNDGRP`/`SNDMAP`, chosen from the CON actor scripts and the map's
   ambient sounds), and a sound that is not resident is loaded asynchronously and played when it
@@ -463,12 +481,13 @@ Regression and measurement tools built on the harness:
   `CdSearchFile`) and the stack share the space above `.bss`. The `ramcheck` CMake target (run by
   `build.sh`, `build.ps1` and `build.cmd`) enforces that the end of
   `.bss` (`_end`) stays at or below 0x801F8000, keeping 32 KB for them (it prints
-  `RAM: _end=..., stack reserve N KB`; the current build leaves about 79 KB, a `-DPS1_PROF` build with the
-  sampling profiler 37 KB).
+  `RAM: _end=..., stack reserve N KB`; the current build leaves about 74 KB, a `-DPS1_PROF` build with the
+  sampling profiler 39 KB: it uses 60 KB primitive buffers instead of 72 KB).
 - **Performance**: the 3D view runs Build's column visibility at 128 columns (`REND_COLS`) and emits merged
   multi-column quads; the engine sources are built with `-O3`, the game logic with `-Os` (see Building).
-  Measured on the frozen scenes of `tools/framecheck.py` the renderer takes 2.3 vsyncs for the E1L1 start
-  view and 5.4 for the heaviest sampled view (E2L9); E1L1 runs at about 20–30 fps in PCSX-Redux.
+  Measured on the frozen scenes of `tools/framecheck.py` the renderer takes 2.1 vsyncs for the E1L1 start
+  view and 5.1 for the heaviest sampled view (E2L9); a game tic costs about 0.26 vsyncs on E1L1 (1500 tics
+  of `-DPS1_TICBENCH`); E1L1 runs at about 20–30 fps in PCSX-Redux.
 - **Character type**: plain `char` is unsigned, as in the Watcom-built original. The build
   applies `-funsigned-char` to the game sources.
 
@@ -485,6 +504,9 @@ Known limitations:
   demos or RTS remote sounds.
 - Wall textures fall back to half-resolution copies under VRAM pressure; world sprites are always
   half resolution (blocky at point-blank range).
+- An effect that is not tied to the weapon in hand (an exploding barrel while holding the pistol, an
+  enemy's projectile) can still miss its first frames the first time it plays on a level: its tiles are
+  read when it starts, and a CD read takes longer than the first frames last.
 - Power-on to the logo takes about 17 s in PCSX-Redux (the loading screen is up for the last 8 s) and a level
   load about 6 s (loading screens with progress
   bars); saving takes several seconds (BIOS card routines; music pauses meanwhile).
